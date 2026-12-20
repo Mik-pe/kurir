@@ -1,0 +1,23 @@
+// Minimal kurir HTTP server example: `dunder run --example hello`
+capability network, filesystem, stdio, unsafe
+
+import ..src.lib.{ Request, Response, Router, Server, ServerConfig }
+
+fn index(_req: &mut Request, res: &mut Response) {
+    res.text(200, "Hej från kurir!")
+}
+
+fn greet(req: &mut Request, res: &mut Response) {
+    name := req.param("name").unwrap_or("världen")
+    res.text(200, f"Hej, {name}!")
+}
+
+fn main() {
+    mut router := Router::new()
+    _ := router.get("/", index)
+    _ := router.get("/hello/:name", greet)
+
+    cfg := ServerConfig::bind("127.0.0.1", u16(8080))
+    print("kurir listening on http://127.0.0.1:8080\n")
+    Server::new(move cfg, &router).serve().unwrap()
+}

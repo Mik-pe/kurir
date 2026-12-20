@@ -1,0 +1,258 @@
+// kurir.ws — Pure-Dunder RFC 6455 WebSocket handshake (FIPS 180-4 SHA-1 + Base64)
+// and zero-copy incremental frame codec with 64-bit SWAR unmasking.
+capability unsafe
+
+import std.base64 as base64
+import std.bytes as bytes
+import .http.{ append_bytes, append_str }
+
+pub const WS_OP_CONT: u8 = u8(0x0)
+pub const WS_OP_TEXT: u8 = u8(0x1)
+pub const WS_OP_BINARY: u8 = u8(0x2)
+pub const WS_OP_CLOSE: u8 = u8(0x8)
+pub const WS_OP_PING: u8 = u8(0x9)
+pub const WS_OP_PONG: u8 = u8(0xA)
+
+const WS_GUID: string = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+// ---------------------------------------------------------------------------
+// Pure-Dunder SHA-1 (used exclusively for RFC 6455 Sec-WebSocket-Accept)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+fn rotl32(v: u32, n: i32) -> u32 {
+    v.rotate_left(n)
+}
+
+pub fn sha1(data: &[]u8) -> [u8; 20] {
+    mut h0 := u32(0x67452301)
+    mut h1 := u32(0xEFCDAB89)
+    mut h2 := u32(0x98BADCFE)
+    mut h3 := u32(0x10325476)
+    mut h4 := u32(0xC3D2E1F0)
+
+    bit_len := u64(data.len) * u64(8)
+    mut msg: []u8 = []
+    msg.reserve(data.len + 72)
+    bytes.extend_from_slice(&mut msg, data)
+    msg.push(u8(0x80))
+    while (msg.len % 64) != 56 {
+        msg.push(u8(0))
+    }
+    // 64-bit big-endian bit length
+    for shift in [56, 48, 40, 32, 24, 16, 8, 0] {
+        msg.push(u8(bit_len.shr(shift).bit_and(u64(0xFF))))
+    }
+
+    mut w: [u32; 80] = [u32(0); 80]
+    mut off := 0
+    while off < msg.len {
+        for i in 0..16 {
+            p := off + i * 4
+            w[i] = u32(msg[p]).shl(24)
+                .bit_or(u32(msg[p + 1]).shl(16))
+                .bit_or(u32(msg[p + 2]).shl(8))
+                .bit_or(u32(msg[p + 3]))
+        }
+        for i in 16..80 {
+            w[i] = rotl32(w[i - 3].bit_xor(w[i - 8]).bit_xor(w[i - 14]).bit_xor(w[i - 16]), 1)
+        }
+        mut a := h0
+        mut b := h1
+        mut c := h2
+        mut d := h3
+        mut e := h4
+        for i in 0..80 {
+            mut f := u32(0)
+            mut k := u32(0)
+            if i < 20 {
+                f = b.bit_and(c).bit_or(b.bit_not().bit_and(d))
+                k = u32(0x5A827999)
+            } else if i < 40 {
+                f = b.bit_xor(c).bit_xor(d)
+                k = u32(0x6ED9EBA1)
+            } else if i < 60 {
+                f = b.bit_and(c).bit_or(b.bit_and(d)).bit_or(c.bit_and(d))
+                k = u32(0x8F1BBCDC)
+            } else {
+                f = b.bit_xor(c).bit_xor(d)
+                k = u32(0xCA62C1D6)
+            }
+            temp := rotl32(a, 5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(w[i])
+            e = d
+            d = c
+            c = rotl32(b, 30)
+            b = a
+            a = temp
+        }
+        h0 = h0.wrapping_add(a)
+        h1 = h1.wrapping_add(b)
+        h2 = h2.wrapping_add(c)
+        h3 = h3.wrapping_add(d)
+        h4 = h4.wrapping_add(e)
+        off += 64
+    }
+
+    mut out: [u8; 20] = [u8(0); 20]
+    hs: [u32; 5] = [h0, h1, h2, h3, h4]
+    for i in 0..5 {
+        v := hs[i]
+        out[i * 4] = u8(v.shr(24).bit_and(u32(0xFF)))
+        out[i * 4 + 1] = u8(v.shr(16).bit_and(u32(0xFF)))
+        out[i * 4 + 2] = u8(v.shr(8).bit_and(u32(0xFF)))
+        out[i * 4 + 3] = u8(v.bit_and(u32(0xFF)))
+    }
+    out
+}
+
+pub fn compute_accept_key(client_key: &[]u8) -> string {
+    mut buf: []u8 = []
+    buf.reserve(client_key.len + WS_GUID.len)
+    append_bytes(&mut buf, client_key)
+    append_str(&mut buf, WS_GUID.as_str())
+    digest := sha1(&buf)
+    base64.encode(&digest)
+}
+
+pub fn write_upgrade_response(client_key: &[]u8, out: &mut []u8) {
+    accept := compute_accept_key(client_key)
+    append_str(out, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+    append_str(out, accept.as_str())
+    append_str(out, "\r\n\r\n")
+}
+
+// ---------------------------------------------------------------------------
+// RFC 6455 Frame Decoder & Encoder (64-bit SWAR fast unmasking)
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub enum WsDecodeStatus {
+    Complete(i32, u8, bool), // (consumed_bytes, opcode, fin)
+    Incomplete,
+    ProtocolError,
+}
+
+// Decodes one RFC 6455 client->server frame from `buf[start..end]` into `payload_out`.
+pub fn decode_client_frame(
+    buf: &[]u8,
+    start: i32,
+    end: i32,
+    max_payload: i32,
+    payload_out: &mut []u8,
+) -> WsDecodeStatus {
+    avail := end - start
+    if avail < 2 { return .Incomplete }
+    b0 := buf[start]
+    b1 := buf[start + 1]
+    fin := b0.bit_and(u8(0x80)) != u8(0)
+    rsv := b0.bit_and(u8(0x70))
+    if rsv != u8(0) { return .ProtocolError }
+    opcode := b0.bit_and(u8(0x0F))
+    masked := b1.bit_and(u8(0x80)) != u8(0)
+    if !masked { return .ProtocolError } // RFC 6455 §5.1: client frames MUST be masked
+
+    mut len_code := i64(b1.bit_and(u8(0x7F)))
+    mut pos := start + 2
+    if len_code == 126 {
+        if end - pos < 2 { return .Incomplete }
+        len_code = i64(u32(buf[pos]).shl(8).bit_or(u32(buf[pos + 1])))
+        pos += 2
+    } else if len_code == 127 {
+        if end - pos < 8 { return .Incomplete }
+        mut v := u64(0)
+        for i in 0..8 {
+            v = v.shl(8).bit_or(u64(buf[pos + i]))
+        }
+        if v.bit_and(u64(0x8000_0000_0000_0000)) != u64(0) { return .ProtocolError }
+        if v > u64(max_payload) { return .ProtocolError }
+        len_code = i64(v)
+        pos += 8
+    }
+
+    if len_code > i64(max_payload) { return .ProtocolError }
+    // Control frames must have payload <= 125 and FIN=1
+    if opcode >= u8(8) && (len_code > 125 || !fin) { return .ProtocolError }
+
+    plen := i32(len_code)
+    if end - pos < 4 + plen { return .Incomplete }
+
+    m0 := buf[pos]
+    m1 := buf[pos + 1]
+    m2 := buf[pos + 2]
+    m3 := buf[pos + 3]
+    pstart := pos + 4
+
+    payload_out.clear()
+    if plen > 0 {
+        payload_out.reserve(plen)
+        // Fast 64-bit SWAR XOR unmasking (8 bytes per cycle)
+        mask4: [u8; 4] = [m0, m1, m2, m3]
+        m32 := u32(m0)
+            .bit_or(u32(m1).shl(8))
+            .bit_or(u32(m2).shl(16))
+            .bit_or(u32(m3).shl(24))
+        m64 := u64(m32).bit_or(u64(m32).shl(32))
+        mut i := 0
+        unsafe {
+            src := addr_of(&buf[0]).add(usize(pstart))
+            while i + 8 <= plen {
+                w := src.add(usize(i)).cast<u64>().read_unaligned().bit_xor(m64)
+                payload_out.push(u8(w.bit_and(u64(0xFF))))
+                payload_out.push(u8(w.shr(8).bit_and(u64(0xFF))))
+                payload_out.push(u8(w.shr(16).bit_and(u64(0xFF))))
+                payload_out.push(u8(w.shr(24).bit_and(u64(0xFF))))
+                payload_out.push(u8(w.shr(32).bit_and(u64(0xFF))))
+                payload_out.push(u8(w.shr(40).bit_and(u64(0xFF))))
+                payload_out.push(u8(w.shr(48).bit_and(u64(0xFF))))
+                payload_out.push(u8(w.shr(56).bit_and(u64(0xFF))))
+                i += 8
+            }
+            while i < plen {
+                payload_out.push(src.add(usize(i)).read().bit_xor(mask4[i.bit_and(3)]))
+                i += 1
+            }
+        }
+    }
+
+    consumed := (pstart + plen) - start
+    .Complete(consumed, opcode, fin)
+}
+
+// Encode an unmasked server->client RFC 6455 frame directly into `out`.
+pub fn encode_server_frame(opcode: u8, payload: &[]u8, out: &mut []u8) {
+    out.push(u8(0x80).bit_or(opcode.bit_and(u8(0x0F))))
+    n := payload.len
+    if n < 126 {
+        out.push(u8(n))
+    } else if n <= 65535 {
+        out.push(u8(126))
+        out.push(u8(n.shr(8).bit_and(255)))
+        out.push(u8(n.bit_and(255)))
+    } else {
+        out.push(u8(127))
+        u := u64(n)
+        for shift in [56, 48, 40, 32, 24, 16, 8, 0] {
+            out.push(u8(u.shr(shift).bit_and(u64(0xFF))))
+        }
+    }
+    if n > 0 {
+        bytes.extend_from_slice(out, payload)
+    }
+}
+
+pub fn encode_text_frame(text: &str, out: &mut []u8) {
+    encode_server_frame(WS_OP_TEXT, text.as_bytes(), out)
+}
+
+pub fn encode_binary_frame(data: &[]u8, out: &mut []u8) {
+    encode_server_frame(WS_OP_BINARY, data, out)
+}
+
+pub fn encode_pong_frame(payload: &[]u8, out: &mut []u8) {
+    encode_server_frame(WS_OP_PONG, payload, out)
+}
+
+pub fn encode_close_frame(code: u16, out: &mut []u8) {
+    payload: [u8; 2] = [u8(code.shr(8).bit_and(u16(0xFF))), u8(code.bit_and(u16(0xFF)))]
+    encode_server_frame(WS_OP_CLOSE, &payload, out)
+}

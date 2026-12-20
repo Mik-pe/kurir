@@ -1,0 +1,71 @@
+// High-performance benchmark server for kurir (HTTP & HTTPS).
+// Usage:
+//   bench_server [--port 8080] [--workers 0] [--cert cert.pem --key key.pem]
+capability network, filesystem, stdio, unsafe
+
+import std.parse as parse
+import sys
+import ..src.lib.{ Request, Response, Router, Server, ServerConfig, TlsConfig }
+
+fn plaintext(_req: &mut Request, res: &mut Response) {
+    res.text(200, "Hello, World!")
+}
+
+fn json_hello(_req: &mut Request, res: &mut Response) {
+    res.json_raw(200, "{\"message\":\"Hello, World!\"}")
+}
+
+fn user_by_id(req: &mut Request, res: &mut Response) {
+    empty: [u8; 0] = []
+    id := req.param_bytes("id").unwrap_or(&empty)
+    res.send_parts3(200, "application/json", "{\"id\":\"", id, "\",\"ok\":true}")
+}
+
+fn echo_body(req: &mut Request, res: &mut Response) {
+    res.bytes(200, "application/octet-stream", req.body())
+}
+
+fn main() {
+    mut port: u16 = u16(8080)
+    mut workers: i32 = 0
+    mut cert_path := ""
+    mut key_path := ""
+
+    argc := sys.arg_count()
+    mut i := 1
+    while i < argc {
+        arg := sys.arg(i)
+        if arg == "--port" && i + 1 < argc {
+            p := parse.value<i32>(sys.arg(i + 1)).unwrap_or(8080)
+            port = u16(p)
+            i += 2
+        } else if arg == "--workers" && i + 1 < argc {
+            workers = parse.value<i32>(sys.arg(i + 1)).unwrap_or(0)
+            i += 2
+        } else if arg == "--cert" && i + 1 < argc {
+            cert_path = sys.arg(i + 1)
+            i += 2
+        } else if arg == "--key" && i + 1 < argc {
+            key_path = sys.arg(i + 1)
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+
+    mut router := Router::new()
+    _ := router.get("/plaintext", plaintext)
+    _ := router.get("/json", json_hello)
+    _ := router.get("/users/:id", user_by_id)
+    _ := router.post("/echo", echo_body)
+
+    mut cfg := ServerConfig::bind("127.0.0.1", port)
+        .with_workers(workers)
+        .with_max_conns_per_worker(4096)
+
+    if cert_path.len > 0 && key_path.len > 0 {
+        cfg = cfg.with_tls(TlsConfig::from_pem_files(cert_path.as_str(), key_path.as_str()))
+    }
+
+    Server::new(move cfg, &router).serve().unwrap()
+}

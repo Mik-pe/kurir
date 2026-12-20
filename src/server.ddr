@@ -1,0 +1,1926 @@
+// kurir.server — Shared-nothing thread-per-core multi-worker HTTP/1.1 + HTTPS + WebSocket server.
+//
+// Each worker thread owns:
+//   - Its own SO_REUSEPORT listening socket (zero cross-thread accept contention)
+//   - Its own kqueue (macOS) / epoll (Linux) reactor with coalesced changelists
+//   - Its own Structure-of-Arrays (SoA) ConnTable + contiguous read slab
+//   - Its own L1-hot response scratch buffers (zero heap allocations per request!)
+//   - Its own per-second cached HTTP `Date:` header (zero date syscalls per request)
+//   - Its own lock-free StaticCache and RateLimiterTable
+capability network, filesystem, stdio, unsafe
+
+import std.bytes as bytes
+import std.ffi as ffi
+import std.signal as signal
+import std.sync as sync
+import std.thread as thread
+import std.time as time
+import .http.{
+    Params, append_bytes, format_http_date_header,
+}
+import .middleware.{ RateLimiterTable, apply_request_id, log_access }
+import .parser.{
+    ParsedHead, decode_chunked_body, parse_request_head,
+}
+import .reactor.{
+    EV_EOF, EV_ERR, EV_READ, EV_WAKE, EV_WRITE, IO_AGAIN, LISTEN_TOKEN,
+    Reactor, ReactorEvent, WAKE_TOKEN, accept_nonblock, close_fd, create_listener,
+    read_nonblock, shutdown_write_fd, write_nonblock,
+}
+import .request.{ Locals, Request }
+import .response.{ Response }
+import .router.{ CompiledRouter, Router }
+import .slab.{
+    CF_CLOSE_AFTER_WR, CF_HAS_READ_REQ, CF_OVERFLOW_IN, CF_TLS,
+    CF_WRITE_ARMED, CONN_CLOSING, CONN_FREE, CONN_HTTP, CONN_TLS_HS, CONN_WS, ConnTable,
+}
+import .static_files.{ StaticCache, try_serve_static }
+import .tls.{
+    TLS_OK, TLS_WANT_READ, TLS_WANT_WRITE, TlsConfig, TlsContext,
+    ssl_create_for_fd, ssl_destroy, ssl_handshake_step, ssl_pending,
+    ssl_read_nonblock, ssl_write_nonblock,
+}
+import .ws.{
+    WS_OP_BINARY, WS_OP_CLOSE, WS_OP_PING, WS_OP_PONG, WS_OP_TEXT,
+    decode_client_frame, encode_close_frame, encode_pong_frame, write_upgrade_response,
+}
+
+// ---------------------------------------------------------------------------
+// Server Configuration
+// ---------------------------------------------------------------------------
+
+pub struct ServerConfig {
+    host: string,
+    port: u16,
+    workers: i32, // 0 = auto (available CPU cores)
+    max_conns_per_worker: i32,
+    read_slab_bytes: i32,
+    max_header_bytes: i32,
+    max_body_bytes: i64,
+    keep_alive_timeout_ms: i64,
+    header_timeout_ms: i64,
+    max_requests_per_conn: u32, // 0 = unlimited
+    max_ws_frame_bytes: i32,
+    backlog: i32,
+    tls: Option<TlsConfig>,
+    install_signals: bool,
+    send_date_header: bool,
+}
+
+impl ServerConfig {
+    pub fn defaults() -> Self {
+        Self {
+            host: "127.0.0.1",
+            port: u16(8080),
+            workers: 0,
+            max_conns_per_worker: 2048,
+            read_slab_bytes: 8192,
+            max_header_bytes: 16384,
+            max_body_bytes: 10 * 1024 * 1024,
+            keep_alive_timeout_ms: 60000,
+            header_timeout_ms: 15000,
+            max_requests_per_conn: u32(0),
+            max_ws_frame_bytes: 1024 * 1024,
+            backlog: 4096,
+            tls: .None,
+            install_signals: false,
+            send_date_header: true,
+        }
+    }
+
+    pub fn bind(host: &str, port: u16) -> Self {
+        mut cfg := Self::defaults()
+        cfg.host = host.clone()
+        cfg.port = port
+        cfg
+    }
+
+    pub fn with_workers(move mut self, n: i32) -> Self {
+        self.workers = n
+        self
+    }
+
+    pub fn with_max_conns_per_worker(move mut self, n: i32) -> Self {
+        self.max_conns_per_worker = n
+        self
+    }
+
+    pub fn with_read_slab_bytes(move mut self, n: i32) -> Self {
+        self.read_slab_bytes = n
+        self
+    }
+
+    pub fn with_max_header_bytes(move mut self, n: i32) -> Self {
+        self.max_header_bytes = n
+        self
+    }
+
+    pub fn with_max_body_bytes(move mut self, n: i64) -> Self {
+        self.max_body_bytes = n
+        self
+    }
+
+    pub fn with_keep_alive_timeout_ms(move mut self, ms: i64) -> Self {
+        self.keep_alive_timeout_ms = ms
+        self
+    }
+
+    pub fn with_header_timeout_ms(move mut self, ms: i64) -> Self {
+        self.header_timeout_ms = ms
+        self
+    }
+
+    pub fn with_max_requests_per_conn(move mut self, n: u32) -> Self {
+        self.max_requests_per_conn = n
+        self
+    }
+
+    pub fn with_tls(move mut self, move tls_cfg: TlsConfig) -> Self {
+        self.tls = .Some(move tls_cfg)
+        self
+    }
+
+    pub fn with_signals(move mut self, enabled: bool) -> Self {
+        self.install_signals = enabled
+        self
+    }
+
+    pub fn with_date_header(move mut self, enabled: bool) -> Self {
+        self.send_date_header = enabled
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Batched Lock-Free Observability Counters
+// ---------------------------------------------------------------------------
+
+pub struct StatsSnapshot {
+    requests_total: i64,
+    active_conns: i64,
+    bytes_read: i64,
+    bytes_written: i64,
+    tls_handshakes: i64,
+    ws_upgrades: i64,
+    status_2xx: i64,
+    status_4xx: i64,
+    status_5xx: i64,
+}
+
+pub struct ServerStats {
+    requests_total: sync.AtomicI64,
+    active_conns: sync.AtomicI64,
+    bytes_read: sync.AtomicI64,
+    bytes_written: sync.AtomicI64,
+    tls_handshakes: sync.AtomicI64,
+    ws_upgrades: sync.AtomicI64,
+    status_2xx: sync.AtomicI64,
+    status_4xx: sync.AtomicI64,
+    status_5xx: sync.AtomicI64,
+}
+
+impl ServerStats {
+    pub fn new() -> Self {
+        Self {
+            requests_total: sync.AtomicI64::new(0),
+            active_conns: sync.AtomicI64::new(0),
+            bytes_read: sync.AtomicI64::new(0),
+            bytes_written: sync.AtomicI64::new(0),
+            tls_handshakes: sync.AtomicI64::new(0),
+            ws_upgrades: sync.AtomicI64::new(0),
+            status_2xx: sync.AtomicI64::new(0),
+            status_4xx: sync.AtomicI64::new(0),
+            status_5xx: sync.AtomicI64::new(0),
+        }
+    }
+
+    pub fn clone_handles(&self) -> Self {
+        Self {
+            requests_total: self.requests_total.clone_handle(),
+            active_conns: self.active_conns.clone_handle(),
+            bytes_read: self.bytes_read.clone_handle(),
+            bytes_written: self.bytes_written.clone_handle(),
+            tls_handshakes: self.tls_handshakes.clone_handle(),
+            ws_upgrades: self.ws_upgrades.clone_handle(),
+            status_2xx: self.status_2xx.clone_handle(),
+            status_4xx: self.status_4xx.clone_handle(),
+            status_5xx: self.status_5xx.clone_handle(),
+        }
+    }
+
+    pub fn snapshot(&self) -> StatsSnapshot {
+        StatsSnapshot {
+            requests_total: self.requests_total.load(),
+            active_conns: self.active_conns.load(),
+            bytes_read: self.bytes_read.load(),
+            bytes_written: self.bytes_written.load(),
+            tls_handshakes: self.tls_handshakes.load(),
+            ws_upgrades: self.ws_upgrades.load(),
+            status_2xx: self.status_2xx.load(),
+            status_4xx: self.status_4xx.load(),
+            status_5xx: self.status_5xx.load(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Immutable Shared Server State (owned by Box<SharedState>, outlives workers)
+// ---------------------------------------------------------------------------
+
+struct SharedState {
+    router: CompiledRouter,
+    tls_ctx: Option<TlsContext>,
+    max_conns_per_worker: i32,
+    read_slab_bytes: i32,
+    max_header_bytes: i32,
+    max_body_bytes: i64,
+    keep_alive_timeout_ms: i64,
+    header_timeout_ms: i64,
+    max_requests_per_conn: u32,
+    max_ws_frame_bytes: i32,
+    send_date_header: bool,
+}
+
+struct PendingConn {
+    fd: i32,
+    peer_ip: u32,
+    peer_port: u16,
+}
+
+struct WorkerArgs {
+    worker_id: u32,
+    listen_fd: i32, // >= 0 for direct SO_REUSEPORT / single-worker; -1 when fed by acceptor
+    incoming: sync.Mutex<[]PendingConn>,
+    shared_addr: usize,
+    stop_flag: sync.AtomicBool,
+    wake_fd_out: sync.AtomicI64,
+    ready_flag: sync.AtomicBool,
+    stats: ServerStats,
+}
+
+struct AcceptorArgs {
+    listen_fd: i32,
+    stop_flag: sync.AtomicBool,
+    wake_fd_out: sync.AtomicI64,
+    ready_flag: sync.AtomicBool,
+    worker_queues: []sync.Mutex<[]PendingConn>,
+    worker_wake_fds: []sync.AtomicI64,
+}
+
+@cfg(os = "macos")
+fn use_dedicated_acceptor(n_workers: i32) -> bool { n_workers > 1 }
+
+@cfg(os = "linux")
+fn use_dedicated_acceptor(_n_workers: i32) -> bool { false }
+
+// Per-worker local batch stats (flushed once per poll cycle to avoid atomic contention).
+struct BatchCounters {
+    reqs: i64,
+    rx: i64,
+    tx: i64,
+    tls_hs: i64,
+    ws_up: i64,
+    s2xx: i64,
+    s4xx: i64,
+    s5xx: i64,
+}
+
+impl BatchCounters {
+    fn zero() -> Self {
+        Self { reqs: 0, rx: 0, tx: 0, tls_hs: 0, ws_up: 0, s2xx: 0, s4xx: 0, s5xx: 0 }
+    }
+
+    fn flush(&mut self, stats: &ServerStats) {
+        if self.reqs != 0 { _ := stats.requests_total.fetch_add(self.reqs); self.reqs = 0 }
+        if self.rx != 0 { _ := stats.bytes_read.fetch_add(self.rx); self.rx = 0 }
+        if self.tx != 0 { _ := stats.bytes_written.fetch_add(self.tx); self.tx = 0 }
+        if self.tls_hs != 0 { _ := stats.tls_handshakes.fetch_add(self.tls_hs); self.tls_hs = 0 }
+        if self.ws_up != 0 { _ := stats.ws_upgrades.fetch_add(self.ws_up); self.ws_up = 0 }
+        if self.s2xx != 0 { _ := stats.status_2xx.fetch_add(self.s2xx); self.s2xx = 0 }
+        if self.s4xx != 0 { _ := stats.status_4xx.fetch_add(self.s4xx); self.s4xx = 0 }
+        if self.s5xx != 0 { _ := stats.status_5xx.fetch_add(self.s5xx); self.s5xx = 0 }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RunningServer handle (supports background serving, live port(), stats(), graceful shutdown)
+// ---------------------------------------------------------------------------
+
+@resource(dispose)
+pub opaque struct RunningServer {
+    port: u16,
+    worker_count: i32,
+    is_tls: bool,
+    stop_flag: sync.AtomicBool,
+    wake_fds: []sync.AtomicI64,
+    handles: []thread.JoinHandle<()>,
+    stats: ServerStats,
+    // Owned raw heap pointer to SharedState; freed via Box::from_raw AFTER all workers join!
+    shared_raw: *mut SharedState,
+    stopped: bool,
+}
+
+impl RunningServer {
+    pub fn port(&self) -> u16 { self.port }
+    pub fn workers(&self) -> i32 { self.worker_count }
+    pub fn is_tls(&self) -> bool { self.is_tls }
+    pub fn stats(&self) -> StatsSnapshot { self.stats.snapshot() }
+
+    pub fn shutdown(&mut self) {
+        if self.stopped { return }
+        self.stopped = true
+        self.stop_flag.store(true)
+        // Wake every worker's kqueue/epoll immediately
+        for w in &self.wake_fds {
+            fd := i32(w.load())
+            if fd >= 0 { Reactor::wake_raw(fd) }
+        }
+        // Join all worker threads cleanly before SharedState drops
+        while self.handles.len > 0 {
+            h := self.handles.pop()
+            _ := h.join()
+        }
+        if !self.shared_raw.is_null() {
+            unsafe { _ := Box::from_raw(self.shared_raw) }
+            self.shared_raw = ffi.null_mut<SharedState>()
+        }
+    }
+
+    fn dispose(&mut self) {
+        self.shutdown()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public Server entrypoints
+// ---------------------------------------------------------------------------
+
+pub struct Server {
+    config: ServerConfig,
+    router: CompiledRouter,
+}
+
+impl Server {
+    pub fn new(move config: ServerConfig, router: &Router) -> Self {
+        Self {
+            config: move config,
+            router: router.compile(),
+        }
+    }
+
+    pub fn from_compiled(move config: ServerConfig, move router: CompiledRouter) -> Self {
+        Self {
+            config: move config,
+            router: move router,
+        }
+    }
+
+    // Start the server asynchronously on worker threads and return a RunningServer handle.
+    pub fn start(move self) -> Result<RunningServer, string> {
+        signal.ignore_sigpipe()
+
+        mut n_workers := self.config.workers
+        if n_workers <= 0 {
+            cpus := i32(thread.available_parallelism())
+            n_workers = if cpus < 1 { 1 } else if cpus > 64 { 64 } else { cpus }
+        }
+
+        // Initialize TLS context once if configured
+        tls_ctx := match move self.config.tls {
+            .Some(tcfg) => .Some(TlsContext::from_config(&tcfg)?),
+            .None => .None,
+        }
+        is_tls := tls_ctx.is_some()
+
+        // Bind listener(s):
+        // - Linux (or single-worker): one SO_REUSEPORT listener per worker
+        // - macOS multi-worker: single listener + round-robin acceptor thread (Darwin SO_REUSEPORT does not LB accept())
+        dedicated_acc := use_dedicated_acceptor(n_workers)
+        reuse_port := !dedicated_acc && n_workers > 1
+        (fd0, actual_port) := create_listener(
+            self.config.host.as_str(),
+            self.config.port,
+            self.config.backlog,
+            reuse_port,
+        )?
+
+        mut listen_fds: []i32 = []
+        listen_fds.reserve(n_workers)
+        if dedicated_acc {
+            for _ in 0..n_workers { listen_fds.push(-1) }
+        } else {
+            listen_fds.push(fd0)
+            for _ in 1..n_workers {
+                match create_listener(self.config.host.as_str(), actual_port, self.config.backlog, true) {
+                    .Ok((fd, _)) => listen_fds.push(fd),
+                    .Err(err) => {
+                        for lfd in &listen_fds { close_fd(lfd) }
+                        return .Err(err)
+                    },
+                }
+            }
+        }
+
+        shared_raw := Box::into_raw(Box::new(SharedState {
+            router: move self.router,
+            tls_ctx: move tls_ctx,
+            max_conns_per_worker: self.config.max_conns_per_worker,
+            read_slab_bytes: self.config.read_slab_bytes,
+            max_header_bytes: self.config.max_header_bytes,
+            max_body_bytes: self.config.max_body_bytes,
+            keep_alive_timeout_ms: self.config.keep_alive_timeout_ms,
+            header_timeout_ms: self.config.header_timeout_ms,
+            max_requests_per_conn: self.config.max_requests_per_conn,
+            max_ws_frame_bytes: self.config.max_ws_frame_bytes,
+            send_date_header: self.config.send_date_header,
+        }))
+        shared_addr := shared_raw.addr()
+
+        stop_flag := sync.AtomicBool::new(false)
+        stats := ServerStats::new()
+        mut wake_fds: []sync.AtomicI64 = []
+        mut ready_flags: []sync.AtomicBool = []
+        mut worker_queues: []sync.Mutex<[]PendingConn> = []
+        mut worker_wake_handles: []sync.AtomicI64 = []
+        mut handles: []thread.JoinHandle<()> = []
+        wake_fds.reserve(n_workers + 1)
+        ready_flags.reserve(n_workers + 1)
+        worker_queues.reserve(n_workers)
+        worker_wake_handles.reserve(n_workers)
+        handles.reserve(n_workers + 1)
+
+        for i in 0..n_workers {
+            wfd := sync.AtomicI64::new(-1)
+            rdy := sync.AtomicBool::new(false)
+            inc_q := sync.Mutex<[]PendingConn>::new([])
+            args := WorkerArgs {
+                worker_id: u32(i),
+                listen_fd: listen_fds[i],
+                incoming: inc_q.clone_handle(),
+                shared_addr: shared_addr,
+                stop_flag: stop_flag.clone_handle(),
+                wake_fd_out: wfd.clone_handle(),
+                ready_flag: rdy.clone_handle(),
+                stats: stats.clone_handles(),
+            }
+            worker_queues.push(move inc_q)
+            worker_wake_handles.push(wfd.clone_handle())
+            wake_fds.push(move wfd)
+            ready_flags.push(move rdy)
+            match thread.spawn<WorkerArgs, ()>(worker_entry, move args) {
+                .Ok(h) => handles.push(move h),
+                .Err(code) => {
+                    stop_flag.store(true)
+                    for wf in &wake_fds {
+                        fd := i32(wf.load())
+                        if fd >= 0 { Reactor::wake_raw(fd) }
+                    }
+                    while handles.len > 0 {
+                        jh := handles.pop()
+                        _ := jh.join()
+                    }
+                    if dedicated_acc {
+                        close_fd(fd0)
+                    } else {
+                        for j in i..n_workers { close_fd(listen_fds[j]) }
+                    }
+                    unsafe { _ := Box::from_raw(shared_raw) }
+                    return .Err(f"failed to spawn worker thread {i} (err {code})")
+                },
+            }
+        }
+
+        // Wait until all workers have initialized their kqueue/epoll reactors
+        for rdy in &ready_flags {
+            mut tries := 0
+            while !rdy.load() && tries < 2000 {
+                thread.sleep_us(200)
+                tries += 1
+            }
+        }
+
+        // Spawn dedicated round-robin acceptor on macOS multi-worker mode
+        if dedicated_acc {
+            acc_wfd := sync.AtomicI64::new(-1)
+            acc_rdy := sync.AtomicBool::new(false)
+            acc_args := AcceptorArgs {
+                listen_fd: fd0,
+                stop_flag: stop_flag.clone_handle(),
+                wake_fd_out: acc_wfd.clone_handle(),
+                ready_flag: acc_rdy.clone_handle(),
+                worker_queues: move worker_queues,
+                worker_wake_fds: move worker_wake_handles,
+            }
+            wake_fds.push(move acc_wfd)
+            match thread.spawn<AcceptorArgs, ()>(acceptor_entry, move acc_args) {
+                .Ok(h) => {
+                    handles.push(move h)
+                    mut tries := 0
+                    while !acc_rdy.load() && tries < 2000 {
+                        thread.sleep_us(200)
+                        tries += 1
+                    }
+                },
+                .Err(code) => {
+                    close_fd(fd0)
+                    stop_flag.store(true)
+                    for wf in &wake_fds {
+                        fd := i32(wf.load())
+                        if fd >= 0 { Reactor::wake_raw(fd) }
+                    }
+                    while handles.len > 0 {
+                        jh := handles.pop()
+                        _ := jh.join()
+                    }
+                    unsafe { _ := Box::from_raw(shared_raw) }
+                    return .Err(f"failed to spawn acceptor thread (err {code})")
+                },
+            }
+        }
+
+        .Ok(RunningServer {
+            port: actual_port,
+            worker_count: n_workers,
+            is_tls: is_tls,
+            stop_flag: move stop_flag,
+            wake_fds: move wake_fds,
+            handles: move handles,
+            stats: move stats,
+            shared_raw: shared_raw,
+            stopped: false,
+        })
+    }
+
+    // Start and block until CancelToken triggers (or SIGINT/SIGTERM if install_signals=true).
+    pub fn serve_with_cancel(move self, cancel: &sync.CancelToken) -> Result<(), string> {
+        install_sig := self.config.install_signals
+        if install_sig {
+            _ := signal.install_shutdown_handler()
+        }
+        mut running := self.start()?
+        while !cancel.is_cancelled() {
+            if install_sig && signal.shutdown_requested() { break }
+            thread.sleep_ms(25)
+        }
+        running.shutdown()
+        .Ok
+    }
+
+    // Start and block until SIGINT/SIGTERM.
+    pub fn serve(move mut self) -> Result<(), string> {
+        self.config.install_signals = true
+        cancel := sync.CancelToken::new()
+        self.serve_with_cancel(&cancel)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-Worker Event Loop (Shared-Nothing Thread-per-Core)
+// ---------------------------------------------------------------------------
+
+fn now_ms() -> i64 {
+    ns := time.monotonic_ns()
+    if ns >= 0 { return ns / 1000000 }
+    0
+}
+
+fn acceptor_entry(move args: AcceptorArgs) {
+    listen_fd := args.listen_fd
+    defer { close_fd(listen_fd) }
+
+    mut reactor := match Reactor::new() {
+        .Ok(r) => move r,
+        .Err(_) => {
+            args.ready_flag.store(true)
+            return
+        },
+    }
+    args.wake_fd_out.store(i64(reactor.raw_fd()))
+    reactor.add_read(listen_fd, LISTEN_TOKEN)
+    reactor.flush_changes()
+    args.ready_flag.store(true)
+
+    n_workers := args.worker_queues.len
+    mut next_w := 0
+    mut events: [ReactorEvent; 256] = [ReactorEvent::empty(); 256]
+    mut batch_per_worker: [][]PendingConn = []
+    batch_per_worker.reserve(n_workers)
+    for _ in 0..n_workers { batch_per_worker.push([]) }
+
+    while !args.stop_flag.load() {
+        nev := reactor.poll(100, &mut events)
+        if args.stop_flag.load() { break }
+        for i in 0..nev {
+            ev := events[i]
+            if ev.token != LISTEN_TOKEN { continue }
+            // Drain all waiting connections and distribute evenly round-robin!
+            mut any := false
+            for _ in 0..256 {
+                ar := accept_nonblock(listen_fd)
+                if ar.fd < 0 { break }
+                batch_per_worker[next_w].push(PendingConn {
+                    fd: ar.fd,
+                    peer_ip: ar.peer_ip,
+                    peer_port: ar.peer_port,
+                })
+                next_w += 1
+                if next_w >= n_workers { next_w = 0 }
+                any = true
+            }
+            if any {
+                for w in 0..n_workers {
+                    if batch_per_worker[w].len == 0 { continue }
+                    {
+                        mut g := args.worker_queues[w].lock()
+                        q := g.get_mut()
+                        for pc in &batch_per_worker[w] {
+                            q.push(pc)
+                        }
+                    }
+                    batch_per_worker[w].clear()
+                    wfd := i32(args.worker_wake_fds[w].load())
+                    if wfd >= 0 { Reactor::wake_raw(wfd) }
+                }
+            }
+        }
+    }
+}
+
+fn drain_incoming_conns(
+    incoming: &sync.Mutex<[]PendingConn>,
+    reactor: &mut Reactor,
+    conns: &mut ConnTable,
+    shared_ptr: *const SharedState,
+    now: i64,
+    stats: &ServerStats,
+    scratch: &mut []PendingConn,
+) {
+    scratch.clear()
+    {
+        mut g := incoming.lock()
+        q := g.get_mut()
+        if q.len == 0 { return }
+        for i in 0..q.len { scratch.push(q[i]) }
+        q.clear()
+    }
+    tls_raw := unsafe {
+        match &shared_ptr.tls_ctx {
+            .Some(tc) => tc.raw(),
+            .None => ffi.null_mut<ffi.c_void>(),
+        }
+    }
+    is_tls := !tls_raw.is_null()
+    mut accepted: i64 = 0
+    for i in 0..scratch.len {
+        pc := scratch[i]
+        slot := conns.acquire(pc.fd, pc.peer_ip, pc.peer_port, is_tls, now)
+        if slot < 0 {
+            close_fd(pc.fd)
+            continue
+        }
+        if is_tls {
+            ssl := unsafe { ssl_create_for_fd(tls_raw, pc.fd) }
+            if ssl.is_null() {
+                conns.release(slot)
+                close_fd(pc.fd)
+                continue
+            }
+            conns.tls_handles[slot] = ssl
+        }
+        token := conns.make_token(slot)
+        reactor.add_read(pc.fd, token)
+        accepted += 1
+    }
+    if accepted > 0 {
+        _ := stats.active_conns.fetch_add(accepted)
+    }
+}
+
+fn worker_entry(move args: WorkerArgs) {
+    listen_fd := args.listen_fd
+    defer { if listen_fd >= 0 { close_fd(listen_fd) } }
+
+    mut reactor := match Reactor::new() {
+        .Ok(r) => move r,
+        .Err(_) => {
+            args.ready_flag.store(true)
+            return
+        },
+    }
+    args.wake_fd_out.store(i64(reactor.raw_fd()))
+    if listen_fd >= 0 {
+        reactor.add_read(listen_fd, LISTEN_TOKEN)
+        reactor.flush_changes()
+    }
+    args.ready_flag.store(true)
+
+    // Obtain shared immutable reference (guaranteed alive until thread joins!)
+    shared_ptr := unsafe { ptr(args.shared_addr).cast<SharedState>() }
+    max_conns := unsafe { shared_ptr.max_conns_per_worker }
+    slab_bytes := unsafe { shared_ptr.read_slab_bytes }
+    send_date := unsafe { shared_ptr.send_date_header }
+
+    mut conns := ConnTable::new(max_conns, slab_bytes)
+    mut events: [ReactorEvent; 256] = [ReactorEvent::empty(); 256]
+
+    // Worker-local reusable L1-hot scratch buffers (0 heap allocs per request!)
+    mut out_scratch: []u8 = []
+    out_scratch.reserve(16384)
+    mut hdr_scratch: []u8 = []
+    hdr_scratch.reserve(2048)
+    mut body_scratch: []u8 = []
+    body_scratch.reserve(8192)
+    mut chunk_scratch: []u8 = []
+    chunk_scratch.reserve(4096)
+    mut aux_scratch: []u8 = []
+    aux_scratch.reserve(4096)
+    mut ws_payload: []u8 = []
+    ws_payload.reserve(4096)
+    mut ws_reply: []u8 = []
+    ws_reply.reserve(4096)
+    mut locals := Locals::new()
+    mut head := ParsedHead::empty()
+    mut params := Params::empty()
+    mut incoming_scratch: []PendingConn = []
+    incoming_scratch.reserve(64)
+
+    mut static_cache := StaticCache::new()
+    mut rate_limiter: Option<RateLimiterTable> = unsafe {
+        match &shared_ptr.router.rate_limit {
+            .Some(rc) => .Some(RateLimiterTable::new(rc)),
+            .None => .None,
+        }
+    }
+
+    // Per-worker cached 37-byte HTTP Date header (derived from monotonic ms, 0 extra syscalls!)
+    mut cached_date: [u8; 37] = [u8(0); 37]
+    init_ms := now_ms()
+    mut unix_offset_sec: i64 = time.unix_now_secs() - (init_ms / 1000)
+    mut cached_sec: i64 = -1
+    mut last_sweep_ms: i64 = init_ms
+    mut req_seq: u64 = u64(0)
+    mut batch := BatchCounters::zero()
+    mut draining := false
+    mut drain_deadline_ms: i64 = 0
+
+    while true {
+        if !draining && args.stop_flag.load() {
+            draining = true
+            if listen_fd >= 0 {
+                reactor.remove_read(listen_fd)
+                reactor.flush_changes()
+            }
+            drain_deadline_ms = now_ms() + 2000
+            if conns.active_count() == 0 { break }
+        }
+        if draining {
+            if conns.active_count() == 0 || now_ms() >= drain_deadline_ms { break }
+        }
+
+        poll_timeout := if draining { 20 } else { 250 }
+        nev := reactor.poll(poll_timeout, &mut events)
+        cur_ms := now_ms()
+
+        // Update cached Date header at most once per second (zero extra clock syscalls!)
+        if send_date {
+            unix_s := unix_offset_sec + (cur_ms / 1000)
+            if unix_s != cached_sec {
+                cached_sec = unix_s
+                format_http_date_header(unix_s, &mut cached_date)
+            }
+        }
+
+        for i in 0..nev {
+            ev := events[i]
+            if ev.flags.bit_and(EV_WAKE) != u8(0) || ev.token == WAKE_TOKEN {
+                if !draining && listen_fd < 0 {
+                    drain_incoming_conns(
+                        &args.incoming,
+                        &mut reactor,
+                        &mut conns,
+                        shared_ptr,
+                        cur_ms,
+                        &args.stats,
+                        &mut incoming_scratch,
+                    )
+                }
+                continue
+            }
+
+            if ev.token == LISTEN_TOKEN {
+                if !draining {
+                    accept_batch(
+                        listen_fd,
+                        &mut reactor,
+                        &mut conns,
+                        shared_ptr,
+                        cur_ms,
+                        &args.stats,
+                    )
+                }
+                continue
+            }
+
+            slot := conns.resolve_token(ev.token)
+            if slot < 0 { continue }
+
+            if ev.flags.bit_and(EV_ERR) != u8(0) {
+                close_connection(&mut reactor, &mut conns, slot, &args.stats)
+                continue
+            }
+
+            state := conns.states[slot]
+
+            if state == CONN_TLS_HS {
+                step_tls_handshake(
+                    slot,
+                    &mut reactor,
+                    &mut conns,
+                    shared_ptr,
+                    cur_ms,
+                    &mut batch,
+                    &args.stats,
+                    &mut out_scratch,
+                    &mut hdr_scratch,
+                    &mut body_scratch,
+                    &mut chunk_scratch,
+                    &mut aux_scratch,
+                    &mut locals,
+                    &mut head,
+                    &mut params,
+                    &cached_date,
+                    send_date,
+                    args.worker_id,
+                    &mut req_seq,
+                    &mut static_cache,
+                    &mut rate_limiter,
+                )
+                continue
+            }
+
+            if ev.flags.bit_and(EV_WRITE) != u8(0) {
+                handle_write_ready(slot, &mut reactor, &mut conns, cur_ms, &mut batch, &args.stats)
+                if conns.states[slot] == CONN_FREE { continue }
+            }
+
+            if ev.flags.bit_and(EV_READ) != u8(0) || ev.flags.bit_and(EV_EOF) != u8(0) {
+                cur_state := conns.states[slot]
+                if cur_state == CONN_HTTP {
+                    handle_http_read(
+                        slot,
+                        &mut reactor,
+                        &mut conns,
+                        shared_ptr,
+                        cur_ms,
+                        &mut batch,
+                        &args.stats,
+                        &mut out_scratch,
+                        &mut hdr_scratch,
+                        &mut body_scratch,
+                        &mut chunk_scratch,
+                        &mut aux_scratch,
+                        &mut locals,
+                        &mut head,
+                        &mut params,
+                        &cached_date,
+                        send_date,
+                        args.worker_id,
+                        &mut req_seq,
+                        &mut static_cache,
+                        &mut rate_limiter,
+                    )
+                } else if cur_state == CONN_WS {
+                    handle_ws_read(
+                        slot,
+                        &mut reactor,
+                        &mut conns,
+                        shared_ptr,
+                        cur_ms,
+                        &mut batch,
+                        &args.stats,
+                        &mut ws_payload,
+                        &mut ws_reply,
+                        &mut out_scratch,
+                    )
+                }
+            }
+        }
+
+        // Flush batched stats (batches 256+ reqs under heavy load; flushes promptly when quiet)
+        if batch.reqs >= 256 || batch.tls_hs > 0 || batch.ws_up > 0 || nev <= 2 {
+            batch.flush(&args.stats)
+        }
+
+        // Periodic O(active) idle / header timeout sweep + wall-clock offset resync
+        if cur_ms - last_sweep_ms >= 1000 {
+            last_sweep_ms = cur_ms
+            batch.flush(&args.stats)
+            unix_offset_sec = time.unix_now_secs() - (cur_ms / 1000)
+            ka_to := unsafe { shared_ptr.keep_alive_timeout_ms }
+            hdr_to := unsafe { shared_ptr.header_timeout_ms }
+            sweep_timeouts(&mut reactor, &mut conns, cur_ms, ka_to, hdr_to, &args.stats)
+        }
+    }
+
+    // Close all remaining live connections cleanly on shutdown
+    while conns.active_slots.len > 0 {
+        s := conns.active_slots[conns.active_slots.len - 1]
+        close_connection(&mut reactor, &mut conns, s, &args.stats)
+    }
+    batch.flush(&args.stats)
+}
+
+// ---------------------------------------------------------------------------
+// Accept Batching & Connection Lifecycle
+// ---------------------------------------------------------------------------
+
+fn accept_batch(
+    listen_fd: i32,
+    reactor: &mut Reactor,
+    conns: &mut ConnTable,
+    shared_ptr: *const SharedState,
+    now: i64,
+    stats: &ServerStats,
+) {
+    tls_raw := unsafe {
+        match &shared_ptr.tls_ctx {
+            .Some(tc) => tc.raw(),
+            .None => ffi.null_mut<ffi.c_void>(),
+        }
+    }
+    is_tls := !tls_raw.is_null()
+
+    mut accepted: i64 = 0
+    for _ in 0..64 {
+        ar := accept_nonblock(listen_fd)
+        if ar.fd < 0 { break }
+        slot := conns.acquire(ar.fd, ar.peer_ip, ar.peer_port, is_tls, now)
+        if slot < 0 {
+            close_fd(ar.fd)
+            continue
+        }
+        if is_tls {
+            ssl := unsafe { ssl_create_for_fd(tls_raw, ar.fd) }
+            if ssl.is_null() {
+                conns.release(slot)
+                close_fd(ar.fd)
+                continue
+            }
+            conns.tls_handles[slot] = ssl
+        }
+        token := conns.make_token(slot)
+        reactor.add_read(ar.fd, token)
+        accepted += 1
+    }
+    if accepted > 0 {
+        _ := stats.active_conns.fetch_add(accepted)
+    }
+}
+
+fn close_connection(
+    reactor: &mut Reactor,
+    conns: &mut ConnTable,
+    slot: i32,
+    stats: &ServerStats,
+) {
+    if slot < 0 || conns.states[slot] == CONN_FREE { return }
+    fd := conns.fds[slot]
+    ssl := conns.tls_handles[slot]
+    if !ssl.is_null() {
+        unsafe { ssl_destroy(ssl) }
+        conns.tls_handles[slot] = ffi.null_mut<ffi.c_void>()
+    }
+    if fd >= 0 {
+        // Closing fd removes it automatically from kqueue/epoll on macOS/Linux
+        close_fd(fd)
+    }
+    conns.release(slot)
+    _ := stats.active_conns.fetch_sub(1)
+}
+
+fn sweep_timeouts(
+    reactor: &mut Reactor,
+    conns: &mut ConnTable,
+    now: i64,
+    ka_timeout_ms: i64,
+    hdr_timeout_ms: i64,
+    stats: &ServerStats,
+) {
+    mut i := conns.active_slots.len - 1
+    while i >= 0 {
+        slot := conns.active_slots[i]
+        idle := now - conns.last_active_ms[slot]
+        has_req := conns.flags[slot].bit_and(CF_HAS_READ_REQ) != u8(0)
+        limit := if conns.states[slot] == CONN_WS {
+            ka_timeout_ms * 4
+        } else if has_req {
+            ka_timeout_ms
+        } else {
+            hdr_timeout_ms
+        }
+        if limit > 0 && idle > limit {
+            close_connection(reactor, conns, slot, stats)
+        }
+        i -= 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Low-level Transport Read / Write (Plaintext TCP + Non-Blocking OpenSSL TLS)
+// ---------------------------------------------------------------------------
+
+// Reads into `dst[0..cap]`. Returns > 0 bytes, 0 on EOF, -1 on EAGAIN/WANT_READ,
+// -2 on WANT_WRITE (TLS), -3 on fatal error.
+@inline(always)
+fn transport_read(conns: &ConnTable, slot: i32, dst: *mut u8, cap: i32) -> i32 {
+    if conns.flags[slot].bit_and(CF_TLS) != u8(0) {
+        ssl := conns.tls_handles[slot]
+        rc := unsafe { ssl_read_nonblock(ssl, dst, cap) }
+        if rc >= 0 { return rc }
+        if rc == TLS_WANT_READ { return -1 }
+        if rc == TLS_WANT_WRITE { return -2 }
+        return -3
+    }
+    n := unsafe { read_nonblock(conns.fds[slot], dst, usize(cap)) }
+    if n >= 0 { return i32(n) }
+    if n == IO_AGAIN { return -1 }
+    -3
+}
+
+// Writes `src[0..len]`. Returns > 0 bytes, -1 on EAGAIN/WANT_WRITE, -2 on WANT_READ (TLS), -3 on error.
+@inline(always)
+fn transport_write(conns: &ConnTable, slot: i32, src: *const u8, len: i32) -> i32 {
+    if len <= 0 { return 0 }
+    if conns.flags[slot].bit_and(CF_TLS) != u8(0) {
+        ssl := conns.tls_handles[slot]
+        rc := unsafe { ssl_write_nonblock(ssl, src, len) }
+        if rc > 0 { return rc }
+        if rc == TLS_WANT_WRITE { return -1 }
+        if rc == TLS_WANT_READ { return -2 }
+        return -3
+    }
+    n := unsafe { write_nonblock(conns.fds[slot], src, usize(len)) }
+    if n > 0 { return i32(n) }
+    if n == IO_AGAIN { return -1 }
+    -3
+}
+
+// Optimistic zero-copy write flush directly from worker L1-hot `out_scratch`!
+fn flush_output_buf(
+    slot: i32,
+    reactor: &mut Reactor,
+    conns: &mut ConnTable,
+    data: &[]u8,
+    batch: &mut BatchCounters,
+    stats: &ServerStats,
+) -> bool {
+    if data.len == 0 { return true }
+
+    // If connection already has queued unsent bytes, append and keep write armed
+    if conns.has_pending_out(slot) {
+        conns.queue_pending_out(slot, data, 0)
+        ensure_write_armed(slot, reactor, conns)
+        return true
+    }
+
+    // Fast path: write straight from L1-hot buffer without touching pending_out or EVFILT_WRITE!
+    mut sent := 0
+    while sent < data.len {
+        n := unsafe {
+            p := addr_of(&data[0]).add(usize(sent))
+            transport_write(conns, slot, p, data.len - sent)
+        }
+        if n > 0 {
+            sent += n
+            batch.tx += i64(n)
+            continue
+        }
+        if n == -1 || n == -2 {
+            // Partial write / backpressure -> queue remaining tail & arm write readiness
+            conns.queue_pending_out(slot, data, sent)
+            if n == -1 {
+                ensure_write_armed(slot, reactor, conns)
+            }
+            return true
+        }
+        // Fatal write error
+        close_connection(reactor, conns, slot, stats)
+        return false
+    }
+    true
+}
+
+@inline(always)
+fn ensure_write_armed(slot: i32, reactor: &mut Reactor, conns: &mut ConnTable) {
+    if conns.flags[slot].bit_and(CF_WRITE_ARMED) == u8(0) {
+        conns.flags[slot] = conns.flags[slot].bit_or(CF_WRITE_ARMED)
+        reactor.arm_write(conns.fds[slot], conns.make_token(slot))
+    }
+}
+
+@inline(always)
+fn ensure_write_disarmed(slot: i32, reactor: &mut Reactor, conns: &mut ConnTable) {
+    if conns.flags[slot].bit_and(CF_WRITE_ARMED) != u8(0) {
+        conns.flags[slot] = conns.flags[slot].bit_and(CF_WRITE_ARMED.bit_not())
+        reactor.disarm_write(conns.fds[slot], conns.make_token(slot))
+    }
+}
+
+fn handle_write_ready(
+    slot: i32,
+    reactor: &mut Reactor,
+    conns: &mut ConnTable,
+    now: i64,
+    batch: &mut BatchCounters,
+    stats: &ServerStats,
+) {
+    conns.last_active_ms[slot] = now
+    while conns.has_pending_out(slot) {
+        off := conns.pending_out_off[slot]
+        rem := conns.pending_out[slot].len - off
+        n := unsafe {
+            p := addr_of(&conns.pending_out[slot][0]).add(usize(off))
+            transport_write(conns, slot, p, rem)
+        }
+        if n > 0 {
+            conns.pending_out_off[slot] = off + n
+            batch.tx += i64(n)
+            continue
+        }
+        if n == -1 || n == -2 {
+            return // still blocked
+        }
+        close_connection(reactor, conns, slot, stats)
+        return
+    }
+    conns.pending_out[slot].clear()
+    conns.pending_out_off[slot] = 0
+    ensure_write_disarmed(slot, reactor, conns)
+
+    if conns.flags[slot].bit_and(CF_CLOSE_AFTER_WR) != u8(0) {
+        shutdown_write_fd(conns.fds[slot])
+        close_connection(reactor, conns, slot, stats)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Non-Blocking TLS Handshake Step
+// ---------------------------------------------------------------------------
+
+fn step_tls_handshake(
+    slot: i32,
+    reactor: &mut Reactor,
+    conns: &mut ConnTable,
+    shared_ptr: *const SharedState,
+    now: i64,
+    batch: &mut BatchCounters,
+    stats: &ServerStats,
+    out_scratch: &mut []u8,
+    hdr_scratch: &mut []u8,
+    body_scratch: &mut []u8,
+    chunk_scratch: &mut []u8,
+    aux_scratch: &mut []u8,
+    locals: &mut Locals,
+    head: &mut ParsedHead,
+    params: &mut Params,
+    cached_date: &[u8; 37],
+    send_date: bool,
+    worker_id: u32,
+    req_seq: &mut u64,
+    static_cache: &mut StaticCache,
+    rate_limiter: &mut Option<RateLimiterTable>,
+) {
+    conns.last_active_ms[slot] = now
+    rc := unsafe { ssl_handshake_step(conns.tls_handles[slot]) }
+    if rc == TLS_OK {
+        ensure_write_disarmed(slot, reactor, conns)
+        conns.states[slot] = CONN_HTTP
+        batch.tls_hs += 1
+        // Immediately check if client sent HTTP bytes piggybacked on final TLS flight
+        handle_http_read(
+            slot, reactor, conns, shared_ptr, now, batch, stats,
+            out_scratch, hdr_scratch, body_scratch, chunk_scratch, aux_scratch,
+            locals, head, params, cached_date, send_date, worker_id, req_seq,
+            static_cache, rate_limiter,
+        )
+        return
+    }
+    if rc == TLS_WANT_WRITE {
+        ensure_write_armed(slot, reactor, conns)
+        return
+    }
+    if rc == TLS_WANT_READ {
+        ensure_write_disarmed(slot, reactor, conns)
+        return
+    }
+    close_connection(reactor, conns, slot, stats)
+}
+
+// ---------------------------------------------------------------------------
+// HTTP/1.1 Pipelined Request Read, Parse, Route & Flush Loop
+// ---------------------------------------------------------------------------
+
+fn handle_http_read(
+    slot: i32,
+    reactor: &mut Reactor,
+    conns: &mut ConnTable,
+    shared_ptr: *const SharedState,
+    now: i64,
+    batch: &mut BatchCounters,
+    stats: &ServerStats,
+    out_scratch: &mut []u8,
+    hdr_scratch: &mut []u8,
+    body_scratch: &mut []u8,
+    chunk_scratch: &mut []u8,
+    aux_scratch: &mut []u8,
+    locals: &mut Locals,
+    head: &mut ParsedHead,
+    params: &mut Params,
+    cached_date: &[u8; 37],
+    send_date: bool,
+    worker_id: u32,
+    req_seq: &mut u64,
+    static_cache: &mut StaticCache,
+    rate_limiter: &mut Option<RateLimiterTable>,
+) {
+    conns.last_active_ms[slot] = now
+    max_hdr := unsafe { shared_ptr.max_header_bytes }
+    max_body := unsafe { shared_ptr.max_body_bytes }
+    max_reqs := unsafe { shared_ptr.max_requests_per_conn }
+
+    empty_bytes: [u8; 0] = []
+    date_slice := if send_date { &cached_date[0..37] } else { &empty_bytes }
+    mut eof := false
+
+    // Read loop (loops if TLS has buffered records or slab fills)
+    mut read_iters := 0
+    while read_iters < 8 {
+        read_iters += 1
+        using_ov := conns.flags[slot].bit_and(CF_OVERFLOW_IN) != u8(0)
+        mut nread := 0
+
+        if !using_ov {
+            base := conns.slab_base(slot)
+            rlen := conns.read_len[slot]
+            space := conns.read_slot_size - rlen
+            if space <= 0 {
+                conns.spill_read_to_overflow(slot)
+                continue
+            }
+            nread = unsafe {
+                dst := addr_of(&mut conns.read_slab[0]).add(usize(base + rlen))
+                transport_read(conns, slot, dst, space)
+            }
+            if nread > 0 {
+                conns.read_len[slot] = rlen + nread
+                batch.rx += i64(nread)
+            }
+        } else {
+            cur_len := conns.overflow_in[slot].len
+            if i64(cur_len) > max_body + i64(max_hdr) + 4096 {
+                out_scratch.clear()
+                Response::write_error_raw(out_scratch, 413, "Payload Too Large", date_slice, true)
+                _ := flush_output_buf(slot, reactor, conns, &out_scratch[0..out_scratch.len], batch, stats)
+                close_connection(reactor, conns, slot, stats)
+                return
+            }
+            mut tmp: [u8; 8192] = [u8(0); 8192]
+            nread = unsafe { transport_read(conns, slot, addr_of(&mut tmp[0]), 8192) }
+            if nread > 0 {
+                bytes.extend_from_slice(&mut conns.overflow_in[slot], &tmp[0..nread])
+                conns.read_len[slot] = conns.overflow_in[slot].len
+                batch.rx += i64(nread)
+            }
+        }
+
+        if nread == 0 {
+            eof = true
+            break
+        }
+        if nread == -1 {
+            break // EAGAIN / WANT_READ
+        }
+        if nread == -2 {
+            ensure_write_armed(slot, reactor, conns)
+            break
+        }
+        if nread == -3 {
+            close_connection(reactor, conns, slot, stats)
+            return
+        }
+
+        // Process all complete pipelined HTTP requests in buffer!
+        out_scratch.clear()
+        mut upgraded_ws := false
+        mut should_close := false
+
+        while true {
+            is_ov := conns.flags[slot].bit_and(CF_OVERFLOW_IN) != u8(0)
+            abs_off := if is_ov { conns.read_off[slot] } else { conns.slab_base(slot) + conns.read_off[slot] }
+            abs_end := if is_ov { conns.read_len[slot] } else { conns.slab_base(slot) + conns.read_len[slot] }
+            if abs_off >= abs_end { break }
+
+            pstatus := if is_ov {
+                parse_request_head(&conns.overflow_in[slot], abs_off, abs_end, max_hdr, max_body, head)
+            } else {
+                parse_request_head(&conns.read_slab, abs_off, abs_end, max_hdr, max_body, head)
+            }
+
+            match pstatus {
+                .Incomplete => {
+                    // If slab is full and headers still incomplete, spill to overflow!
+                    if !is_ov && conns.read_len[slot] >= conns.read_slot_size {
+                        conns.compact_read_slab(slot)
+                        if conns.read_len[slot] >= conns.read_slot_size {
+                            conns.spill_read_to_overflow(slot)
+                        }
+                    }
+                    break
+                },
+                .Error(err_code) => {
+                    err_msg := match err_code {
+                        413 => "Payload Too Large",
+                        414 => "URI Too Long",
+                        417 => "Expectation Failed",
+                        431 => "Request Header Fields Too Large",
+                        501 => "Not Implemented",
+                        505 => "HTTP Version Not Supported",
+                        _ => "Bad Request",
+                    }
+                    Response::write_error_raw(out_scratch, err_code, err_msg, date_slice, true)
+                    batch.s4xx += 1
+                    should_close = true
+                    conns.read_off[slot] = conns.read_len[slot]
+                    break
+                },
+                .Complete => {},
+            }
+
+            body_start := abs_off + head.head_len
+            mut total_consumed := head.head_len
+            mut body_from_chunk_scratch := false
+            mut body_span_start := body_start
+            mut body_span_len := 0
+
+            if head.is_chunked() {
+                // Send 100 Continue if requested and body not finished
+                if head.expect_continue() && body_start >= abs_end {
+                    cont := "HTTP/1.1 100 Continue\r\n\r\n"
+                    _ := flush_output_buf(slot, reactor, conns, cont.as_bytes(), batch, stats)
+                }
+                cres := if is_ov {
+                    decode_chunked_body(&conns.overflow_in[slot], body_start, abs_end, max_body, chunk_scratch)
+                } else {
+                    decode_chunked_body(&conns.read_slab, body_start, abs_end, max_body, chunk_scratch)
+                }
+                match cres {
+                    .Incomplete => {
+                        if !is_ov && conns.read_len[slot] >= conns.read_slot_size {
+                            conns.spill_read_to_overflow(slot)
+                        }
+                        break
+                    },
+                    .Error(err_code) => {
+                        Response::write_error_raw(out_scratch, err_code, "Bad Chunked Body", date_slice, true)
+                        batch.s4xx += 1
+                        should_close = true
+                        conns.read_off[slot] = conns.read_len[slot]
+                        break
+                    },
+                    .Complete(cbytes) => {
+                        total_consumed = head.head_len + cbytes
+                        body_from_chunk_scratch = true
+                    },
+                }
+            } else if head.content_length > 0 {
+                avail_body := i64(abs_end - body_start)
+                if avail_body < head.content_length {
+                    if head.expect_continue() && avail_body == 0 {
+                        cont := "HTTP/1.1 100 Continue\r\n\r\n"
+                        _ := flush_output_buf(slot, reactor, conns, cont.as_bytes(), batch, stats)
+                    }
+                    // Spill to overflow if head + content_length won't fit in fixed slab
+                    if !is_ov && i64(head.head_len) + head.content_length > i64(conns.read_slot_size) {
+                        conns.spill_read_to_overflow(slot)
+                    } else if !is_ov && conns.read_len[slot] >= conns.read_slot_size {
+                        conns.compact_read_slab(slot)
+                    }
+                    break
+                }
+                body_span_len = i32(head.content_length)
+                total_consumed = head.head_len + body_span_len
+            }
+
+            // Full request received!
+            conns.flags[slot] = conns.flags[slot].bit_or(CF_HAS_READ_REQ)
+            conns.req_counts[slot] = conns.req_counts[slot] + u32(1)
+            batch.reqs += 1
+            req_seq = req_seq + u64(1)
+
+            // Check WebSocket upgrade route!
+            if head.is_ws_upgrade() {
+                ws_found := unsafe {
+                    if is_ov {
+                        path_sl := head.path.slice(&conns.overflow_in[slot])
+                        shared_ptr.router.find_ws_handler(path_sl)
+                    } else {
+                        path_sl := head.path.slice(&conns.read_slab)
+                        shared_ptr.router.find_ws_handler(path_sl)
+                    }
+                }
+                if .Some(ws_fn) := ws_found {
+                    if is_ov {
+                        ws_key := head.headers[i32(head.ws_key_idx)].value.slice(&conns.overflow_in[slot])
+                        write_upgrade_response(ws_key, out_scratch)
+                    } else {
+                        ws_key := head.headers[i32(head.ws_key_idx)].value.slice(&conns.read_slab)
+                        write_upgrade_response(ws_key, out_scratch)
+                    }
+                    conns.ws_handlers[slot] = .Some(ws_fn)
+                    conns.states[slot] = CONN_WS
+                    conns.read_off[slot] = conns.read_off[slot] + total_consumed
+                    batch.ws_up += 1
+                    upgraded_ws = true
+                    break
+                }
+            }
+
+            // Determine keep-alive for this response
+            mut ka := head.keep_alive()
+            if max_reqs > u32(0) && conns.req_counts[slot] >= max_reqs {
+                ka = false
+            }
+            send_ka_hdr := ka && match head.version { .Http10 => true, .Http11 => false }
+            head_only := match head.method { .Head => true, _ => false }
+
+            // Dispatch request through CompiledRouter
+            status_code := if !is_ov {
+                dispatch_request(
+                    shared_ptr,
+                    &conns.read_slab,
+                    if body_from_chunk_scratch {
+                        &chunk_scratch[0..chunk_scratch.len]
+                    } else {
+                        &conns.read_slab[body_span_start..(body_span_start + body_span_len)]
+                    },
+                    head,
+                    params,
+                    conns.peer_ips[slot],
+                    conns.peer_ports[slot],
+                    conns.flags[slot].bit_and(CF_TLS) != u8(0),
+                    ka,
+                    send_ka_hdr,
+                    head_only,
+                    date_slice,
+                    out_scratch,
+                    hdr_scratch,
+                    body_scratch,
+                    aux_scratch,
+                    locals,
+                    worker_id,
+                    req_seq,
+                    now,
+                    static_cache,
+                    rate_limiter,
+                )
+            } else {
+                dispatch_request(
+                    shared_ptr,
+                    &conns.overflow_in[slot],
+                    if body_from_chunk_scratch {
+                        &chunk_scratch[0..chunk_scratch.len]
+                    } else {
+                        &conns.overflow_in[slot][body_span_start..(body_span_start + body_span_len)]
+                    },
+                    head,
+                    params,
+                    conns.peer_ips[slot],
+                    conns.peer_ports[slot],
+                    conns.flags[slot].bit_and(CF_TLS) != u8(0),
+                    ka,
+                    send_ka_hdr,
+                    head_only,
+                    date_slice,
+                    out_scratch,
+                    hdr_scratch,
+                    body_scratch,
+                    aux_scratch,
+                    locals,
+                    worker_id,
+                    req_seq,
+                    now,
+                    static_cache,
+                    rate_limiter,
+                )
+            }
+
+            if status_code >= 200 && status_code < 300 { batch.s2xx += 1 }
+            else if status_code >= 400 && status_code < 500 { batch.s4xx += 1 }
+            else if status_code >= 500 { batch.s5xx += 1 }
+
+            conns.read_off[slot] = conns.read_off[slot] + total_consumed
+
+            if !ka {
+                should_close = true
+                break
+            }
+        }
+
+        // Compact read buffer after pipelined batch
+        if conns.flags[slot].bit_and(CF_OVERFLOW_IN) != u8(0) {
+            conns.compact_overflow_in(slot)
+        } else {
+            conns.compact_read_slab(slot)
+        }
+
+        // Flush all batched responses in ONE write syscall!
+        if out_scratch.len > 0 {
+            if !flush_output_buf(slot, reactor, conns, &out_scratch[0..out_scratch.len], batch, stats) {
+                return
+            }
+        }
+
+        if should_close {
+            if conns.has_pending_out(slot) {
+                conns.flags[slot] = conns.flags[slot].bit_or(CF_CLOSE_AFTER_WR)
+                conns.states[slot] = CONN_CLOSING
+            } else {
+                shutdown_write_fd(conns.fds[slot])
+                close_connection(reactor, conns, slot, stats)
+            }
+            return
+        }
+
+        if upgraded_ws {
+            return
+        }
+
+        // For TLS: keep draining if OpenSSL already decrypted more record bytes!
+        if conns.flags[slot].bit_and(CF_TLS) != u8(0) {
+            pend := unsafe { ssl_pending(conns.tls_handles[slot]) }
+            if pend > 0 { continue }
+        }
+        break
+    }
+
+    if eof && conns.states[slot] != CONN_FREE {
+        if !conns.has_pending_out(slot) {
+            close_connection(reactor, conns, slot, stats)
+        } else {
+            conns.flags[slot] = conns.flags[slot].bit_or(CF_CLOSE_AFTER_WR)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Request Dispatch (Tier-1 Static / Tier-2 Radix Trie + Middleware Pipeline)
+// ---------------------------------------------------------------------------
+
+fn dispatch_request(
+    shared_ptr: *const SharedState,
+    raw: &[]u8,
+    body_buf: &[]u8,
+    head: &ParsedHead,
+    params: &mut Params,
+    remote_ip: u32,
+    remote_port: u16,
+    is_tls: bool,
+    keep_alive: bool,
+    send_ka_header: bool,
+    head_only: bool,
+    date_hdr: &[]u8,
+    conn_out: &mut []u8,
+    hdr_buf: &mut []u8,
+    body_out: &mut []u8,
+    aux_scratch: &mut []u8,
+    locals: &mut Locals,
+    worker_id: u32,
+    req_seq: u64,
+    now: i64,
+    static_cache: &mut StaticCache,
+    rate_limiter: &mut Option<RateLimiterTable>,
+) -> i32 {
+    router := unsafe { &shared_ptr.router }
+    match_res := router.match_route(head.method, raw, head.path, params)
+    // Ultra-fast zero-middleware dispatch path (skips 8 middleware checks + locals clear!)
+    if router.fast_zero_mw {
+        match match_res {
+            .Found(ridx) => {
+                entry := &router.routes[ridx]
+                if entry.before_len == 0 && entry.after_len == 0 {
+                    mut req := Request {
+                        raw: raw,
+                        body_buf: body_buf,
+                        param_names: router.param_names_slice(),
+                        head: head,
+                        params: params,
+                        remote_ip: remote_ip,
+                        remote_port: remote_port,
+                        is_tls: is_tls,
+                        locals: locals,
+                    }
+                    mut res := Response::new(
+                        keep_alive,
+                        send_ka_header,
+                        head_only,
+                        true,
+                        date_hdr,
+                        conn_out,
+                        hdr_buf,
+                        body_out,
+                    )
+                    midx := head.method.index()
+                    handler_opt := if entry.handlers[midx].is_some() {
+                        entry.handlers[midx]
+                    } else {
+                        entry.handlers[0]
+                    }
+                    if .Some(h) := handler_opt {
+                        h(&mut req, &mut res)
+                    }
+                    if !res.fast_flushed { res.finalize() }
+                    return res.get_status()
+                }
+            },
+            _ => {},
+        }
+    }
+
+    if locals.keys.len > 0 { locals.clear() }
+    matched_idx := match match_res {
+        .Found(idx) => idx,
+        _ => -1,
+    }
+    allow_fast := router.allow_fast_flush(matched_idx, head.accepts_gzip())
+    start_ns := if router.access_log { time.monotonic_ns() } else { 0 }
+
+    mut req := Request {
+        raw: raw,
+        body_buf: body_buf,
+        param_names: router.param_names_slice(),
+        head: head,
+        params: params,
+        remote_ip: remote_ip,
+        remote_port: remote_port,
+        is_tls: is_tls,
+        locals: locals,
+    }
+
+    mut res := Response::new(
+        keep_alive,
+        send_ka_header,
+        head_only,
+        allow_fast,
+        date_hdr,
+        conn_out,
+        hdr_buf,
+        body_out,
+    )
+
+    // 1. Rate Limiter (per-worker lock-free SoA token bucket)
+    mut halted := false
+    if .Some(rl) := rate_limiter {
+        if !rl.allow(remote_ip, now) {
+            res.header("Retry-After", "1")
+            res.text(429, "Too Many Requests")
+            halted = true
+        }
+    }
+
+    // 2. Request-ID & Security Headers & CORS
+    if !halted && router.request_id {
+        apply_request_id(&mut req, &mut res, worker_id, req_seq, aux_scratch)
+    }
+    if !halted {
+        if .Some(sec) := &router.security {
+            sec.apply(&req, &mut res)
+        }
+        if .Some(cors) := &router.cors {
+            if !cors.apply(&req, &mut res) {
+                halted = true
+            }
+        }
+    }
+
+    // 3. Global Before Middlewares
+    if !halted {
+        for mw in &router.global_before {
+            if !mw(&mut req, &mut res) {
+                halted = true
+                break
+            }
+        }
+    }
+
+    // 4. Route Dispatch / Static Files / 405 / 404
+    if !halted {
+        match match_res {
+            .Found(ridx) => {
+                entry := &router.routes[ridx]
+                mut route_ok := true
+                for i in 0..entry.before_len {
+                    mw := router.route_before[entry.before_start + i]
+                    if !mw(&mut req, &mut res) {
+                        route_ok = false
+                        break
+                    }
+                }
+                if route_ok {
+                    midx := head.method.index()
+                    handler_opt := if entry.handlers[midx].is_some() {
+                        entry.handlers[midx]
+                    } else {
+                        entry.handlers[0] // HEAD fallback to GET
+                    }
+                    if .Some(h) := handler_opt {
+                        h(&mut req, &mut res)
+                    }
+                    for i in 0..entry.after_len {
+                        amw := router.route_after[entry.after_start + i]
+                        amw(&mut req, &mut res)
+                    }
+                }
+            },
+            .MethodNotAllowed(mask) => {
+                CompiledRouter::format_allow_header(mask, aux_scratch)
+                res.header_bytes("Allow", &aux_scratch[0..aux_scratch.len])
+                if router.auto_options && match head.method { .Options => true, _ => false } {
+                    res.empty(204)
+                } else if .Some(h405) := router.method_not_allowed_handler {
+                    res.status(405)
+                    h405(&mut req, &mut res)
+                } else {
+                    res.text(405, "Method Not Allowed")
+                }
+            },
+            .NotFound => {
+                served_static := try_serve_static(&router.static_mounts, static_cache, &req, &mut res)
+                if !served_static {
+                    if .Some(h404) := router.not_found_handler {
+                        res.status(404)
+                        h404(&mut req, &mut res)
+                    } else {
+                        res.text(404, "Not Found")
+                    }
+                }
+            },
+        }
+    }
+
+    // 5. Global After Middlewares
+    for amw in &router.global_after {
+        amw(&mut req, &mut res)
+    }
+
+    // 6. Gzip Compression (if enabled and not fast-flushed)
+    if .Some(comp) := &router.compression {
+        comp.apply(&req, &mut res, aux_scratch)
+    }
+
+    // 7. Finalize into conn_out
+    res.finalize()
+
+    // 8. Access log
+    if router.access_log {
+        log_access(&req, &res, start_ns)
+    }
+
+    res.get_status()
+}
+
+// ---------------------------------------------------------------------------
+// WebSocket Frame Handling (ws:// and wss://)
+// ---------------------------------------------------------------------------
+
+fn handle_ws_read(
+    slot: i32,
+    reactor: &mut Reactor,
+    conns: &mut ConnTable,
+    shared_ptr: *const SharedState,
+    now: i64,
+    batch: &mut BatchCounters,
+    stats: &ServerStats,
+    ws_payload: &mut []u8,
+    ws_reply: &mut []u8,
+    out_scratch: &mut []u8,
+) {
+    conns.last_active_ms[slot] = now
+    max_frame := unsafe { shared_ptr.max_ws_frame_bytes }
+    ws_fn := match conns.ws_handlers[slot] {
+        .Some(f) => f,
+        .None => {
+            close_connection(reactor, conns, slot, stats)
+            return
+        },
+    }
+
+    using_ov := conns.flags[slot].bit_and(CF_OVERFLOW_IN) != u8(0)
+    mut nread := 0
+    if !using_ov {
+        base := conns.slab_base(slot)
+        rlen := conns.read_len[slot]
+        space := conns.read_slot_size - rlen
+        if space <= 0 {
+            conns.spill_read_to_overflow(slot)
+        } else {
+            nread = unsafe {
+                dst := addr_of(&mut conns.read_slab[0]).add(usize(base + rlen))
+                transport_read(conns, slot, dst, space)
+            }
+            if nread > 0 {
+                conns.read_len[slot] = rlen + nread
+                batch.rx += i64(nread)
+            }
+        }
+    }
+    if conns.flags[slot].bit_and(CF_OVERFLOW_IN) != u8(0) {
+        mut tmp: [u8; 8192] = [u8(0); 8192]
+        nread = unsafe { transport_read(conns, slot, addr_of(&mut tmp[0]), 8192) }
+        if nread > 0 {
+            bytes.extend_from_slice(&mut conns.overflow_in[slot], &tmp[0..nread])
+            conns.read_len[slot] = conns.overflow_in[slot].len
+            batch.rx += i64(nread)
+        }
+    }
+
+    if nread == 0 || nread == -3 {
+        close_connection(reactor, conns, slot, stats)
+        return
+    }
+    if nread == -2 {
+        ensure_write_armed(slot, reactor, conns)
+    }
+
+    out_scratch.clear()
+    mut should_close := false
+    conn_id := conns.make_token(slot)
+
+    while true {
+        is_ov := conns.flags[slot].bit_and(CF_OVERFLOW_IN) != u8(0)
+        abs_off := if is_ov { conns.read_off[slot] } else { conns.slab_base(slot) + conns.read_off[slot] }
+        abs_end := if is_ov { conns.read_len[slot] } else { conns.slab_base(slot) + conns.read_len[slot] }
+        if abs_off >= abs_end { break }
+
+        dres := if is_ov {
+            decode_client_frame(&conns.overflow_in[slot], abs_off, abs_end, max_frame, ws_payload)
+        } else {
+            decode_client_frame(&conns.read_slab, abs_off, abs_end, max_frame, ws_payload)
+        }
+
+        match dres {
+            .Incomplete => {
+                if !is_ov && conns.read_len[slot] >= conns.read_slot_size {
+                    conns.spill_read_to_overflow(slot)
+                }
+                break
+            },
+            .ProtocolError => {
+                encode_close_frame(u16(1002), out_scratch)
+                should_close = true
+                break
+            },
+            .Complete(consumed, opcode, _fin) => {
+                conns.read_off[slot] = conns.read_off[slot] + consumed
+                if opcode == WS_OP_PING {
+                    encode_pong_frame(&ws_payload[0..ws_payload.len], out_scratch)
+                } else if opcode == WS_OP_PONG {
+                    // ignore unsolicited pong
+                } else if opcode == WS_OP_CLOSE {
+                    encode_close_frame(u16(1000), out_scratch)
+                    should_close = true
+                    break
+                } else if opcode == WS_OP_TEXT || opcode == WS_OP_BINARY {
+                    ws_reply.clear()
+                    keep := ws_fn(conn_id, opcode == WS_OP_BINARY, &ws_payload[0..ws_payload.len], ws_reply)
+                    if ws_reply.len > 0 {
+                        append_bytes(out_scratch, &ws_reply[0..ws_reply.len])
+                    }
+                    if !keep {
+                        encode_close_frame(u16(1000), out_scratch)
+                        should_close = true
+                        break
+                    }
+                }
+            },
+        }
+    }
+
+    if conns.flags[slot].bit_and(CF_OVERFLOW_IN) != u8(0) {
+        conns.compact_overflow_in(slot)
+    } else {
+        conns.compact_read_slab(slot)
+    }
+
+    if out_scratch.len > 0 {
+        if !flush_output_buf(slot, reactor, conns, &out_scratch[0..out_scratch.len], batch, stats) {
+            return
+        }
+    }
+    if should_close {
+        if conns.has_pending_out(slot) {
+            conns.flags[slot] = conns.flags[slot].bit_or(CF_CLOSE_AFTER_WR)
+        } else {
+            close_connection(reactor, conns, slot, stats)
+        }
+    }
+}

@@ -1,0 +1,39 @@
+// Dunder bundled std packages/http benchmark server
+capability network
+
+import std.net as net
+import std.parse as parse
+import std.text as text
+import sys
+import http
+
+fn handle(req: &http.Request) -> http.Response {
+    target := req.target_str()
+    if target == "/plaintext" {
+        return http.Response::text(200, "Hello, World!")
+    }
+    if target == "/json" {
+        return http.Response::json(200, "{\"message\":\"Hello, World!\"}")
+    }
+    if text.starts_with(target, "/users/") {
+        id := &target[7..target.len]
+        return http.Response::json(200, f"{{\"id\":\"{id}\",\"ok\":true}}")
+    }
+    http.Response::text(404, "Not Found")
+}
+
+fn main() {
+    mut port := 8080
+    argc := sys.arg_count()
+    mut i := 1
+    while i < argc {
+        if sys.arg(i) == "--port" && i + 1 < argc {
+            port = parse.value<i32>(sys.arg(i + 1)).unwrap_or(8080)
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    listener := net.TcpListener::listen(net.loopback(), port, 128).unwrap()
+    _ := http.serve_fn(&listener, handle)
+}

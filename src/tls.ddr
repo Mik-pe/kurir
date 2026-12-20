@@ -1,0 +1,548 @@
+// kurir.tls — Non-blocking HTTPS (TLS 1.2 & 1.3) powered by runtime-loaded OpenSSL 3/4 via std.dl.
+//
+// Zero compile-time link dependencies: plaintext HTTP apps never load libssl.
+// HTTPS apps load OpenSSL once, share an immutable SSL_CTX across all worker threads,
+// and drive non-blocking SSL_accept / SSL_read / SSL_write directly inside kqueue/epoll.
+capability unsafe
+
+import std.dl as dl
+import std.ffi as ffi
+import std.sync as sync
+
+pub const TLS_OK: i32 = 0
+pub const TLS_WANT_READ: i32 = -1
+pub const TLS_WANT_WRITE: i32 = -2
+pub const TLS_EOF: i32 = -3
+pub const TLS_ERR: i32 = -4
+
+// OpenSSL constants (stable across OpenSSL 1.1.1 / 3.x / 4.x)
+const SSL_FILETYPE_PEM: i32 = 1
+const SSL_ERROR_NONE: i32 = 0
+const SSL_ERROR_WANT_READ: i32 = 2
+const SSL_ERROR_WANT_WRITE: i32 = 3
+const SSL_ERROR_ZERO_RETURN: i32 = 6
+const SSL_CTRL_MODE: i32 = 33
+const SSL_CTRL_SET_MIN_PROTO_VERSION: i32 = 123
+const SSL_MODE_ENABLE_PARTIAL_WRITE: i64 = 1
+const SSL_MODE_ACCEPT_MOVING_WR_BUF: i64 = 2
+const SSL_MODE_RELEASE_BUFFERS: i64 = 16
+const TLS1_2_VERSION: i64 = 0x0303
+const TLS1_3_VERSION: i64 = 0x0304
+const SSL_VERIFY_PEER: i32 = 1
+const SSL_VERIFY_FAIL_IF_NO_CERT: i32 = 2
+
+// C function pointer types
+type FnTlsServerMethod = extern "C" fn() -> *const ffi.c_void
+type FnSslCtxNew = extern "C" fn(*const ffi.c_void) -> *mut ffi.c_void
+type FnSslCtxFree = extern "C" fn(*mut ffi.c_void)
+type FnSslCtxUseCertChainFile = extern "C" fn(*mut ffi.c_void, *const ffi.c_char) -> i32
+type FnSslCtxUseKeyFile = extern "C" fn(*mut ffi.c_void, *const ffi.c_char, i32) -> i32
+type FnSslCtxCheckKey = extern "C" fn(*const ffi.c_void) -> i32
+type FnSslCtxCtrl = extern "C" fn(*mut ffi.c_void, i32, i64, *mut ffi.c_void) -> i64
+type FnSslCtxLoadVerify = extern "C" fn(*mut ffi.c_void, *const ffi.c_char, *const ffi.c_char) -> i32
+type FnSslCtxSetVerify = extern "C" fn(*mut ffi.c_void, i32, *const ffi.c_void)
+type FnSslCtxUseCert = extern "C" fn(*mut ffi.c_void, *mut ffi.c_void) -> i32
+type FnSslCtxUsePkey = extern "C" fn(*mut ffi.c_void, *mut ffi.c_void) -> i32
+type FnSslNew = extern "C" fn(*mut ffi.c_void) -> *mut ffi.c_void
+type FnSslFree = extern "C" fn(*mut ffi.c_void)
+type FnSslSetFd = extern "C" fn(*mut ffi.c_void, i32) -> i32
+type FnSslAccept = extern "C" fn(*mut ffi.c_void) -> i32
+type FnSslRead = extern "C" fn(*mut ffi.c_void, *mut u8, i32) -> i32
+type FnSslWrite = extern "C" fn(*mut ffi.c_void, *const u8, i32) -> i32
+type FnSslShutdown = extern "C" fn(*mut ffi.c_void) -> i32
+type FnSslGetError = extern "C" fn(*const ffi.c_void, i32) -> i32
+type FnSslPending = extern "C" fn(*const ffi.c_void) -> i32
+type FnBioNewMemBuf = extern "C" fn(*const u8, i32) -> *mut ffi.c_void
+type FnBioFree = extern "C" fn(*mut ffi.c_void) -> i32
+type FnPemReadX509 = extern "C" fn(*mut ffi.c_void, *mut ffi.c_void, *const ffi.c_void, *mut ffi.c_void) -> *mut ffi.c_void
+type FnPemReadPkey = extern "C" fn(*mut ffi.c_void, *mut ffi.c_void, *const ffi.c_void, *mut ffi.c_void) -> *mut ffi.c_void
+type FnX509Free = extern "C" fn(*mut ffi.c_void)
+type FnEvpPkeyFree = extern "C" fn(*mut ffi.c_void)
+type FnErrGetError = extern "C" fn() -> u64
+type FnErrErrorStringN = extern "C" fn(u64, *mut u8, usize)
+
+// Global cached OpenSSL function table (initialized once on first HTTPS context creation).
+struct OpenSslApi {
+    loaded: bool,
+    tls_server_method: Option<FnTlsServerMethod>,
+    ssl_ctx_new: Option<FnSslCtxNew>,
+    ssl_ctx_free: Option<FnSslCtxFree>,
+    ssl_ctx_use_cert_chain: Option<FnSslCtxUseCertChainFile>,
+    ssl_ctx_use_key_file: Option<FnSslCtxUseKeyFile>,
+    ssl_ctx_check_key: Option<FnSslCtxCheckKey>,
+    ssl_ctx_ctrl: Option<FnSslCtxCtrl>,
+    ssl_ctx_load_verify: Option<FnSslCtxLoadVerify>,
+    ssl_ctx_set_verify: Option<FnSslCtxSetVerify>,
+    ssl_ctx_use_cert: Option<FnSslCtxUseCert>,
+    ssl_ctx_use_pkey: Option<FnSslCtxUsePkey>,
+    ssl_new: Option<FnSslNew>,
+    ssl_free: Option<FnSslFree>,
+    ssl_set_fd: Option<FnSslSetFd>,
+    ssl_accept: Option<FnSslAccept>,
+    ssl_read: Option<FnSslRead>,
+    ssl_write: Option<FnSslWrite>,
+    ssl_shutdown: Option<FnSslShutdown>,
+    ssl_get_error: Option<FnSslGetError>,
+    ssl_pending: Option<FnSslPending>,
+    bio_new_mem_buf: Option<FnBioNewMemBuf>,
+    bio_free: Option<FnBioFree>,
+    pem_read_x509: Option<FnPemReadX509>,
+    pem_read_pkey: Option<FnPemReadPkey>,
+    x509_free: Option<FnX509Free>,
+    evp_pkey_free: Option<FnEvpPkeyFree>,
+    err_get_error: Option<FnErrGetError>,
+    err_error_string_n: Option<FnErrErrorStringN>,
+}
+
+static OSSL_INIT: sync.StaticOnce = sync.StaticOnce::new()
+static mut OSSL_LOADED: bool = false
+static mut OSSL_SSL_HANDLE: ptr = ptr(0)
+static mut OSSL_CRYPTO_HANDLE: ptr = ptr(0)
+
+static mut FN_TLS_SERVER_METHOD: Option<FnTlsServerMethod> = .None
+static mut FN_SSL_CTX_NEW: Option<FnSslCtxNew> = .None
+static mut FN_SSL_CTX_FREE: Option<FnSslCtxFree> = .None
+static mut FN_SSL_CTX_USE_CERT_CHAIN: Option<FnSslCtxUseCertChainFile> = .None
+static mut FN_SSL_CTX_USE_KEY_FILE: Option<FnSslCtxUseKeyFile> = .None
+static mut FN_SSL_CTX_CHECK_KEY: Option<FnSslCtxCheckKey> = .None
+static mut FN_SSL_CTX_CTRL: Option<FnSslCtxCtrl> = .None
+static mut FN_SSL_CTX_LOAD_VERIFY: Option<FnSslCtxLoadVerify> = .None
+static mut FN_SSL_CTX_SET_VERIFY: Option<FnSslCtxSetVerify> = .None
+static mut FN_SSL_CTX_USE_CERT: Option<FnSslCtxUseCert> = .None
+static mut FN_SSL_CTX_USE_PKEY: Option<FnSslCtxUsePkey> = .None
+static mut FN_SSL_NEW: Option<FnSslNew> = .None
+static mut FN_SSL_FREE: Option<FnSslFree> = .None
+static mut FN_SSL_SET_FD: Option<FnSslSetFd> = .None
+static mut FN_SSL_ACCEPT: Option<FnSslAccept> = .None
+static mut FN_SSL_READ: Option<FnSslRead> = .None
+static mut FN_SSL_WRITE: Option<FnSslWrite> = .None
+static mut FN_SSL_SHUTDOWN: Option<FnSslShutdown> = .None
+static mut FN_SSL_GET_ERROR: Option<FnSslGetError> = .None
+static mut FN_SSL_PENDING: Option<FnSslPending> = .None
+static mut FN_BIO_NEW_MEM_BUF: Option<FnBioNewMemBuf> = .None
+static mut FN_BIO_FREE: Option<FnBioFree> = .None
+static mut FN_PEM_READ_X509: Option<FnPemReadX509> = .None
+static mut FN_PEM_READ_PKEY: Option<FnPemReadPkey> = .None
+static mut FN_X509_FREE: Option<FnX509Free> = .None
+static mut FN_EVP_PKEY_FREE: Option<FnEvpPkeyFree> = .None
+static mut FN_ERR_GET_ERROR: Option<FnErrGetError> = .None
+static mut FN_ERR_ERROR_STRING_N: Option<FnErrErrorStringN> = .None
+
+unsafe fn open_first_raw(cands: &[]string) -> ptr {
+    for c in cands {
+        h := dl.open_now(c.clone())
+        if usize(h) != usize(0) { return h }
+    }
+    ptr(0)
+}
+
+@cfg(os = "macos")
+fn ssl_lib_candidates() -> []string {
+    [
+        "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib",
+        "/opt/homebrew/opt/openssl/lib/libssl.dylib",
+        "/opt/homebrew/lib/libssl.3.dylib",
+        "/opt/homebrew/lib/libssl.dylib",
+        "/usr/local/opt/openssl@3/lib/libssl.3.dylib",
+        "/usr/local/lib/libssl.3.dylib",
+        "libssl.3.dylib",
+        "libssl.dylib",
+    ]
+}
+
+@cfg(os = "macos")
+fn crypto_lib_candidates() -> []string {
+    [
+        "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib",
+        "/opt/homebrew/opt/openssl/lib/libcrypto.dylib",
+        "/opt/homebrew/lib/libcrypto.3.dylib",
+        "/opt/homebrew/lib/libcrypto.dylib",
+        "/usr/local/opt/openssl@3/lib/libcrypto.3.dylib",
+        "/usr/local/lib/libcrypto.3.dylib",
+        "libcrypto.3.dylib",
+        "libcrypto.dylib",
+    ]
+}
+
+@cfg(os = "linux")
+fn ssl_lib_candidates() -> []string {
+    [
+        "libssl.so.3",
+        "libssl.so.1.1",
+        "libssl.so",
+        "/usr/lib/x86_64-linux-gnu/libssl.so.3",
+        "/usr/lib/aarch64-linux-gnu/libssl.so.3",
+        "/usr/lib64/libssl.so.3",
+    ]
+}
+
+@cfg(os = "linux")
+fn crypto_lib_candidates() -> []string {
+    [
+        "libcrypto.so.3",
+        "libcrypto.so.1.1",
+        "libcrypto.so",
+        "/usr/lib/x86_64-linux-gnu/libcrypto.so.3",
+        "/usr/lib/aarch64-linux-gnu/libcrypto.so.3",
+        "/usr/lib64/libcrypto.so.3",
+    ]
+}
+
+fn init_openssl_once() {
+    unsafe {
+        ssl_cands := ssl_lib_candidates()
+        cry_cands := crypto_lib_candidates()
+
+        // Load libcrypto first so libssl's dependencies resolve cleanly
+        ch := open_first_raw(&cry_cands)
+        sh := open_first_raw(&ssl_cands)
+        if usize(sh) == usize(0) { return }
+        OSSL_SSL_HANDLE = sh
+        OSSL_CRYPTO_HANDLE = if usize(ch) != usize(0) { ch } else { sh }
+
+        s0 := dl.symbol_named(sh, "TLS_server_method")
+        s1 := dl.symbol_named(sh, "SSL_CTX_new")
+        s2 := dl.symbol_named(sh, "SSL_CTX_free")
+        s3 := dl.symbol_named(sh, "SSL_CTX_use_certificate_chain_file")
+        s4 := dl.symbol_named(sh, "SSL_CTX_use_PrivateKey_file")
+        s5 := dl.symbol_named(sh, "SSL_CTX_check_private_key")
+        s6 := dl.symbol_named(sh, "SSL_CTX_ctrl")
+        s7 := dl.symbol_named(sh, "SSL_CTX_load_verify_locations")
+        s8 := dl.symbol_named(sh, "SSL_CTX_set_verify")
+        s9 := dl.symbol_named(sh, "SSL_CTX_use_certificate")
+        s10 := dl.symbol_named(sh, "SSL_CTX_use_PrivateKey")
+        s11 := dl.symbol_named(sh, "SSL_new")
+        s12 := dl.symbol_named(sh, "SSL_free")
+        s13 := dl.symbol_named(sh, "SSL_set_fd")
+        s14 := dl.symbol_named(sh, "SSL_accept")
+        s15 := dl.symbol_named(sh, "SSL_read")
+        s16 := dl.symbol_named(sh, "SSL_write")
+        s17 := dl.symbol_named(sh, "SSL_shutdown")
+        s18 := dl.symbol_named(sh, "SSL_get_error")
+        s19 := dl.symbol_named(sh, "SSL_pending")
+
+        c0 := dl.symbol_named(OSSL_CRYPTO_HANDLE, "BIO_new_mem_buf")
+        c1 := dl.symbol_named(OSSL_CRYPTO_HANDLE, "BIO_free")
+        c2 := dl.symbol_named(OSSL_CRYPTO_HANDLE, "PEM_read_bio_X509")
+        c3 := dl.symbol_named(OSSL_CRYPTO_HANDLE, "PEM_read_bio_PrivateKey")
+        c4 := dl.symbol_named(OSSL_CRYPTO_HANDLE, "X509_free")
+        c5 := dl.symbol_named(OSSL_CRYPTO_HANDLE, "EVP_PKEY_free")
+        c6 := dl.symbol_named(OSSL_CRYPTO_HANDLE, "ERR_get_error")
+        c7 := dl.symbol_named(OSSL_CRYPTO_HANDLE, "ERR_error_string_n")
+
+        if usize(s0) == usize(0) || usize(s1) == usize(0) || usize(s11) == usize(0) ||
+            usize(s14) == usize(0) || usize(s15) == usize(0) || usize(s16) == usize(0) ||
+            usize(s18) == usize(0) {
+            return
+        }
+
+        FN_TLS_SERVER_METHOD = .Some(ffi_fn<FnTlsServerMethod>(s0))
+        FN_SSL_CTX_NEW = .Some(ffi_fn<FnSslCtxNew>(s1))
+        if usize(s2) != usize(0) { FN_SSL_CTX_FREE = .Some(ffi_fn<FnSslCtxFree>(s2)) }
+        if usize(s3) != usize(0) { FN_SSL_CTX_USE_CERT_CHAIN = .Some(ffi_fn<FnSslCtxUseCertChainFile>(s3)) }
+        if usize(s4) != usize(0) { FN_SSL_CTX_USE_KEY_FILE = .Some(ffi_fn<FnSslCtxUseKeyFile>(s4)) }
+        if usize(s5) != usize(0) { FN_SSL_CTX_CHECK_KEY = .Some(ffi_fn<FnSslCtxCheckKey>(s5)) }
+        if usize(s6) != usize(0) { FN_SSL_CTX_CTRL = .Some(ffi_fn<FnSslCtxCtrl>(s6)) }
+        if usize(s7) != usize(0) { FN_SSL_CTX_LOAD_VERIFY = .Some(ffi_fn<FnSslCtxLoadVerify>(s7)) }
+        if usize(s8) != usize(0) { FN_SSL_CTX_SET_VERIFY = .Some(ffi_fn<FnSslCtxSetVerify>(s8)) }
+        if usize(s9) != usize(0) { FN_SSL_CTX_USE_CERT = .Some(ffi_fn<FnSslCtxUseCert>(s9)) }
+        if usize(s10) != usize(0) { FN_SSL_CTX_USE_PKEY = .Some(ffi_fn<FnSslCtxUsePkey>(s10)) }
+        FN_SSL_NEW = .Some(ffi_fn<FnSslNew>(s11))
+        if usize(s12) != usize(0) { FN_SSL_FREE = .Some(ffi_fn<FnSslFree>(s12)) }
+        if usize(s13) != usize(0) { FN_SSL_SET_FD = .Some(ffi_fn<FnSslSetFd>(s13)) }
+        FN_SSL_ACCEPT = .Some(ffi_fn<FnSslAccept>(s14))
+        FN_SSL_READ = .Some(ffi_fn<FnSslRead>(s15))
+        FN_SSL_WRITE = .Some(ffi_fn<FnSslWrite>(s16))
+        if usize(s17) != usize(0) { FN_SSL_SHUTDOWN = .Some(ffi_fn<FnSslShutdown>(s17)) }
+        FN_SSL_GET_ERROR = .Some(ffi_fn<FnSslGetError>(s18))
+        if usize(s19) != usize(0) { FN_SSL_PENDING = .Some(ffi_fn<FnSslPending>(s19)) }
+
+        if usize(c0) != usize(0) { FN_BIO_NEW_MEM_BUF = .Some(ffi_fn<FnBioNewMemBuf>(c0)) }
+        if usize(c1) != usize(0) { FN_BIO_FREE = .Some(ffi_fn<FnBioFree>(c1)) }
+        if usize(c2) != usize(0) { FN_PEM_READ_X509 = .Some(ffi_fn<FnPemReadX509>(c2)) }
+        if usize(c3) != usize(0) { FN_PEM_READ_PKEY = .Some(ffi_fn<FnPemReadPkey>(c3)) }
+        if usize(c4) != usize(0) { FN_X509_FREE = .Some(ffi_fn<FnX509Free>(c4)) }
+        if usize(c5) != usize(0) { FN_EVP_PKEY_FREE = .Some(ffi_fn<FnEvpPkeyFree>(c5)) }
+        if usize(c6) != usize(0) { FN_ERR_GET_ERROR = .Some(ffi_fn<FnErrGetError>(c6)) }
+        if usize(c7) != usize(0) { FN_ERR_ERROR_STRING_N = .Some(ffi_fn<FnErrErrorStringN>(c7)) }
+
+        OSSL_LOADED = true
+    }
+}
+
+fn ensure_openssl() -> Result<(), string> {
+    OSSL_INIT.call_once(init_openssl_once)
+    if unsafe { OSSL_LOADED } { return .Ok }
+    .Err("failed to load OpenSSL (libssl.3.dylib / libssl.so.3)")
+}
+
+unsafe fn last_openssl_error() -> string {
+    if .Some(get_err) := FN_ERR_GET_ERROR {
+        code := get_err()
+        if code == u64(0) { return "unknown OpenSSL error" }
+        if .Some(err_str) := FN_ERR_ERROR_STRING_N {
+            mut buf: [u8; 256] = [u8(0); 256]
+            err_str(code, addr_of(&mut buf[0]), usize(256))
+            return ffi.from_cstr_lossy(ptr(addr_of(&buf[0]))).unwrap_or("OpenSSL error")
+        }
+        return f"OpenSSL error 0x{code:x}"
+    }
+    "OpenSSL error"
+}
+
+// ---------------------------------------------------------------------------
+// Public TLS Configuration & Shared Context
+// ---------------------------------------------------------------------------
+
+pub struct TlsConfig {
+    cert_file: string,
+    key_file: string,
+    cert_pem: []u8,
+    key_pem: []u8,
+    client_ca_file: string,
+    require_client_cert: bool,
+    min_tls13: bool,
+    release_buffers: bool, // opt-in memory saving for 100k+ idle TLS conns (trades throughput)
+}
+
+impl TlsConfig {
+    pub fn from_pem_files(cert_path: &str, key_path: &str) -> Self {
+        Self {
+            cert_file: cert_path.clone(),
+            key_file: key_path.clone(),
+            cert_pem: [],
+            key_pem: [],
+            client_ca_file: "",
+            require_client_cert: false,
+            min_tls13: false,
+            release_buffers: false,
+        }
+    }
+
+    pub fn from_pem_bytes(cert_pem: &[]u8, key_pem: &[]u8) -> Self {
+        Self {
+            cert_file: "",
+            key_file: "",
+            cert_pem: cert_pem.clone(),
+            key_pem: key_pem.clone(),
+            client_ca_file: "",
+            require_client_cert: false,
+            min_tls13: false,
+            release_buffers: false,
+        }
+    }
+
+    pub fn with_min_tls13(move mut self, enabled: bool) -> Self {
+        self.min_tls13 = enabled
+        self
+    }
+
+    pub fn with_release_buffers(move mut self, enabled: bool) -> Self {
+        self.release_buffers = enabled
+        self
+    }
+
+    pub fn with_client_ca(move mut self, ca_file: &str, required: bool) -> Self {
+        self.client_ca_file = ca_file.clone()
+        self.require_client_cert = required
+        self
+    }
+}
+
+// Thread-safe shared OpenSSL SSL_CTX wrapper (Sendable + Sync across workers).
+@resource(dispose)
+pub opaque struct TlsContext {
+    ctx: *mut ffi.c_void,
+}
+
+unsafe impl Sendable for TlsContext {}
+unsafe impl Sync for TlsContext {}
+
+impl TlsContext {
+    pub fn from_config(cfg: &TlsConfig) -> Result<Self, string> {
+        ensure_openssl()?
+        unsafe {
+            method_fn := FN_TLS_SERVER_METHOD.unwrap()
+            ctx_new := FN_SSL_CTX_NEW.unwrap()
+            ctx := ctx_new(method_fn())
+            if ctx.is_null() {
+                return .Err("SSL_CTX_new failed: " + last_openssl_error())
+            }
+            mut holder := Self { ctx: ctx }
+
+            // Configure min protocol version (TLS 1.2 default, or TLS 1.3 strict) + partial write mode
+            if .Some(ctrl) := FN_SSL_CTX_CTRL {
+                min_ver := if cfg.min_tls13 { TLS1_3_VERSION } else { TLS1_2_VERSION }
+                _ := ctrl(ctx, SSL_CTRL_SET_MIN_PROTO_VERSION, min_ver, ffi.null_mut<ffi.c_void>())
+                mut mode := SSL_MODE_ENABLE_PARTIAL_WRITE.bit_or(SSL_MODE_ACCEPT_MOVING_WR_BUF)
+                if cfg.release_buffers {
+                    mode = mode.bit_or(SSL_MODE_RELEASE_BUFFERS)
+                }
+                _ := ctrl(ctx, SSL_CTRL_MODE, mode, ffi.null_mut<ffi.c_void>())
+            }
+
+            if cfg.cert_file.len > 0 && cfg.key_file.len > 0 {
+                c_cert := match ffi.CString::new(cfg.cert_file.as_str()) {
+                    .Ok(s) => s,
+                    .Err(_) => { return .Err("invalid cert path") },
+                }
+                c_key := match ffi.CString::new(cfg.key_file.as_str()) {
+                    .Ok(s) => s,
+                    .Err(_) => { return .Err("invalid key path") },
+                }
+                use_cert := FN_SSL_CTX_USE_CERT_CHAIN.unwrap()
+                use_key := FN_SSL_CTX_USE_KEY_FILE.unwrap()
+                if use_cert(ctx, c_cert.as_ptr().cast<ffi.c_char>()) != 1 {
+                    return .Err("failed to load certificate chain: " + last_openssl_error())
+                }
+                if use_key(ctx, c_key.as_ptr().cast<ffi.c_char>(), SSL_FILETYPE_PEM) != 1 {
+                    return .Err("failed to load private key: " + last_openssl_error())
+                }
+            } else if cfg.cert_pem.len > 0 && cfg.key_pem.len > 0 {
+                bio_new := match FN_BIO_NEW_MEM_BUF {
+                    .Some(f) => f,
+                    .None => { return .Err("OpenSSL BIO_new_mem_buf unavailable") },
+                }
+                bio_free := FN_BIO_FREE.unwrap()
+                read_x509 := FN_PEM_READ_X509.unwrap()
+                read_pkey := FN_PEM_READ_PKEY.unwrap()
+                x509_free := FN_X509_FREE.unwrap()
+                pkey_free := FN_EVP_PKEY_FREE.unwrap()
+                use_cert := FN_SSL_CTX_USE_CERT.unwrap()
+                use_pkey := FN_SSL_CTX_USE_PKEY.unwrap()
+
+                cbio := bio_new(addr_of(&cfg.cert_pem[0]), cfg.cert_pem.len)
+                if cbio.is_null() { return .Err("BIO_new_mem_buf failed for cert") }
+                x509 := read_x509(cbio, ffi.null_mut<ffi.c_void>(), ffi.null<ffi.c_void>(), ffi.null_mut<ffi.c_void>())
+                _ := bio_free(cbio)
+                if x509.is_null() { return .Err("PEM_read_bio_X509 failed: " + last_openssl_error()) }
+                rc1 := use_cert(ctx, x509)
+                x509_free(x509)
+                if rc1 != 1 { return .Err("SSL_CTX_use_certificate failed: " + last_openssl_error()) }
+
+                kbio := bio_new(addr_of(&cfg.key_pem[0]), cfg.key_pem.len)
+                if kbio.is_null() { return .Err("BIO_new_mem_buf failed for key") }
+                pkey := read_pkey(kbio, ffi.null_mut<ffi.c_void>(), ffi.null<ffi.c_void>(), ffi.null_mut<ffi.c_void>())
+                _ := bio_free(kbio)
+                if pkey.is_null() { return .Err("PEM_read_bio_PrivateKey failed: " + last_openssl_error()) }
+                rc2 := use_pkey(ctx, pkey)
+                pkey_free(pkey)
+                if rc2 != 1 { return .Err("SSL_CTX_use_PrivateKey failed: " + last_openssl_error()) }
+            } else {
+                return .Err("TlsConfig requires PEM files or PEM bytes")
+            }
+
+            if .Some(check_key) := FN_SSL_CTX_CHECK_KEY {
+                if check_key(ctx.cast_const()) != 1 {
+                    return .Err("certificate/private key mismatch: " + last_openssl_error())
+                }
+            }
+
+            if cfg.client_ca_file.len > 0 {
+                if .Some(load_v) := FN_SSL_CTX_LOAD_VERIFY {
+                    c_ca := match ffi.CString::new(cfg.client_ca_file.as_str()) {
+                        .Ok(s) => s,
+                        .Err(_) => { return .Err("invalid client CA path") },
+                    }
+                    if load_v(ctx, c_ca.as_ptr().cast<ffi.c_char>(), ffi.null<ffi.c_char>()) != 1 {
+                        return .Err("failed to load client CA: " + last_openssl_error())
+                    }
+                    if .Some(set_v) := FN_SSL_CTX_SET_VERIFY {
+                        mode := if cfg.require_client_cert {
+                            SSL_VERIFY_PEER.bit_or(SSL_VERIFY_FAIL_IF_NO_CERT)
+                        } else {
+                            SSL_VERIFY_PEER
+                        }
+                        set_v(ctx, mode, ffi.null<ffi.c_void>())
+                    }
+                }
+            }
+
+            .Ok(move holder)
+        }
+    }
+
+    @inline(always)
+    pub fn raw(&self) -> *mut ffi.c_void { self.ctx }
+
+    fn dispose(&mut self) {
+        if !self.ctx.is_null() {
+            unsafe {
+                if .Some(free_fn) := FN_SSL_CTX_FREE {
+                    free_fn(self.ctx)
+                }
+            }
+            self.ctx = ffi.null_mut<ffi.c_void>()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-connection non-blocking TLS operations (called from worker event loop)
+// ---------------------------------------------------------------------------
+
+pub unsafe fn ssl_create_for_fd(ctx: *mut ffi.c_void, fd: i32) -> *mut ffi.c_void {
+    if ctx.is_null() { return ffi.null_mut<ffi.c_void>() }
+    ssl_new := FN_SSL_NEW.unwrap()
+    ssl_set_fd := FN_SSL_SET_FD.unwrap()
+    ssl := ssl_new(ctx)
+    if ssl.is_null() { return ffi.null_mut<ffi.c_void>() }
+    if ssl_set_fd(ssl, fd) != 1 {
+        if .Some(f) := FN_SSL_FREE { f(ssl) }
+        return ffi.null_mut<ffi.c_void>()
+    }
+    ssl
+}
+
+pub unsafe fn ssl_destroy(ssl: *mut ffi.c_void) {
+    if ssl.is_null() { return }
+    if .Some(sd) := FN_SSL_SHUTDOWN { _ := sd(ssl) }
+    if .Some(f) := FN_SSL_FREE { f(ssl) }
+}
+
+// Non-blocking TLS handshake step. Returns TLS_OK, TLS_WANT_READ, TLS_WANT_WRITE, or TLS_ERR.
+@inline(always)
+pub unsafe fn ssl_handshake_step(ssl: *mut ffi.c_void) -> i32 {
+    accept_fn := FN_SSL_ACCEPT.unwrap()
+    rc := accept_fn(ssl)
+    if rc == 1 { return TLS_OK }
+    get_err := FN_SSL_GET_ERROR.unwrap()
+    err := get_err(ssl.cast_const(), rc)
+    if err == SSL_ERROR_WANT_READ { return TLS_WANT_READ }
+    if err == SSL_ERROR_WANT_WRITE { return TLS_WANT_WRITE }
+    TLS_ERR
+}
+
+// Non-blocking TLS read. Returns > 0 bytes read, 0 on EOF, TLS_WANT_READ, TLS_WANT_WRITE, or TLS_ERR.
+@inline(always)
+pub unsafe fn ssl_read_nonblock(ssl: *mut ffi.c_void, dst: *mut u8, cap: i32) -> i32 {
+    read_fn := FN_SSL_READ.unwrap()
+    n := read_fn(ssl, dst, cap)
+    if n > 0 { return n }
+    get_err := FN_SSL_GET_ERROR.unwrap()
+    err := get_err(ssl.cast_const(), n)
+    if err == SSL_ERROR_WANT_READ { return TLS_WANT_READ }
+    if err == SSL_ERROR_WANT_WRITE { return TLS_WANT_WRITE }
+    if err == SSL_ERROR_ZERO_RETURN { return 0 }
+    TLS_ERR
+}
+
+// Non-blocking TLS write. Returns > 0 bytes written, TLS_WANT_READ, TLS_WANT_WRITE, or TLS_ERR.
+@inline(always)
+pub unsafe fn ssl_write_nonblock(ssl: *mut ffi.c_void, src: *const u8, len: i32) -> i32 {
+    if len <= 0 { return 0 }
+    write_fn := FN_SSL_WRITE.unwrap()
+    n := write_fn(ssl, src, len)
+    if n > 0 { return n }
+    get_err := FN_SSL_GET_ERROR.unwrap()
+    err := get_err(ssl.cast_const(), n)
+    if err == SSL_ERROR_WANT_WRITE { return TLS_WANT_WRITE }
+    if err == SSL_ERROR_WANT_READ { return TLS_WANT_READ }
+    TLS_ERR
+}
+
+@inline(always)
+pub unsafe fn ssl_pending(ssl: *mut ffi.c_void) -> i32 {
+    if .Some(p) := FN_SSL_PENDING { return p(ssl.cast_const()) }
+    0
+}

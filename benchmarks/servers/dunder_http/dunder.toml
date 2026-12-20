@@ -1,0 +1,6 @@
+name = "dunder_http_bench"
+version = "0.1.0"
+root = "main.ddr"
+
+[dependencies]
+http = { git = "https://github.com/Mik-pe/dunder.git", tag = "v2.8.0", subdir = "packages/http", capabilities = ["network"] }

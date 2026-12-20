@@ -1,0 +1,360 @@
+// kurir.static_files — High-performance static file serving with MIME detection,
+// strict path-traversal protection, weak ETag / 304 Not Modified, HTTP Range
+// (206 Partial Content / 416), HEAD support, and a worker-local hot file cache.
+capability filesystem
+
+import std.bytes as bytes
+import sys
+import .http.{
+    append_hex_u64, append_str, eq_bytes_ci, parse_i64_ascii, percent_decode_bytes,
+}
+import .request.{ Request }
+import .response.{ Response }
+import .router.{ StaticMount }
+
+// ---------------------------------------------------------------------------
+// MIME type detection by file extension (ASCII case-insensitive)
+// ---------------------------------------------------------------------------
+
+pub fn mime_type_for_path(path: &str) -> string {
+    mut dot := -1
+    mut i := path.len - 1
+    while i >= 0 {
+        b := path[i]
+        if b == b'.' { dot = i + 1; break }
+        if b == b'/' { break }
+        i -= 1
+    }
+    if dot < 0 || dot >= path.len { return "application/octet-stream" }
+    ext := path[dot..path.len].as_bytes()
+    if eq_bytes_ci(ext, 0, ext.len, "html") || eq_bytes_ci(ext, 0, ext.len, "htm") { return "text/html; charset=utf-8" }
+    if eq_bytes_ci(ext, 0, ext.len, "css") { return "text/css; charset=utf-8" }
+    if eq_bytes_ci(ext, 0, ext.len, "js") || eq_bytes_ci(ext, 0, ext.len, "mjs") { return "text/javascript; charset=utf-8" }
+    if eq_bytes_ci(ext, 0, ext.len, "json") { return "application/json; charset=utf-8" }
+    if eq_bytes_ci(ext, 0, ext.len, "txt") { return "text/plain; charset=utf-8" }
+    if eq_bytes_ci(ext, 0, ext.len, "xml") { return "application/xml; charset=utf-8" }
+    if eq_bytes_ci(ext, 0, ext.len, "svg") { return "image/svg+xml" }
+    if eq_bytes_ci(ext, 0, ext.len, "png") { return "image/png" }
+    if eq_bytes_ci(ext, 0, ext.len, "jpg") || eq_bytes_ci(ext, 0, ext.len, "jpeg") { return "image/jpeg" }
+    if eq_bytes_ci(ext, 0, ext.len, "webp") { return "image/webp" }
+    if eq_bytes_ci(ext, 0, ext.len, "gif") { return "image/gif" }
+    if eq_bytes_ci(ext, 0, ext.len, "ico") { return "image/x-icon" }
+    if eq_bytes_ci(ext, 0, ext.len, "avif") { return "image/avif" }
+    if eq_bytes_ci(ext, 0, ext.len, "wasm") { return "application/wasm" }
+    if eq_bytes_ci(ext, 0, ext.len, "woff2") { return "font/woff2" }
+    if eq_bytes_ci(ext, 0, ext.len, "woff") { return "font/woff" }
+    if eq_bytes_ci(ext, 0, ext.len, "ttf") { return "font/ttf" }
+    if eq_bytes_ci(ext, 0, ext.len, "pdf") { return "application/pdf" }
+    if eq_bytes_ci(ext, 0, ext.len, "csv") { return "text/csv; charset=utf-8" }
+    if eq_bytes_ci(ext, 0, ext.len, "md") { return "text/markdown; charset=utf-8" }
+    if eq_bytes_ci(ext, 0, ext.len, "mp4") { return "video/mp4" }
+    if eq_bytes_ci(ext, 0, ext.len, "webm") { return "video/webm" }
+    if eq_bytes_ci(ext, 0, ext.len, "mp3") { return "audio/mpeg" }
+    if eq_bytes_ci(ext, 0, ext.len, "ogg") { return "audio/ogg" }
+    if eq_bytes_ci(ext, 0, ext.len, "zip") { return "application/zip" }
+    if eq_bytes_ci(ext, 0, ext.len, "gz") { return "application/gzip" }
+    if eq_bytes_ci(ext, 0, ext.len, "map") { return "application/json" }
+    "application/octet-stream"
+}
+
+// ---------------------------------------------------------------------------
+// Strict path sanitization (blocks `..`, NUL, backslashes, and escapes)
+// ---------------------------------------------------------------------------
+
+fn sanitize_rel_path(raw_rel: &[]u8) -> Option<string> {
+    decoded := percent_decode_bytes(raw_rel, 0, raw_rel.len, false)
+    mut out: []u8 = []
+    out.reserve(decoded.len)
+    mut seg_start := 0
+    mut i := 0
+    while i <= decoded.len {
+        is_sep := i == decoded.len || decoded[i] == b'/'
+        if !is_sep {
+            b := decoded[i]
+            if b == u8(0) || b == b'\\' { return .None }
+            i += 1
+            continue
+        }
+        seg_len := i - seg_start
+        if seg_len > 0 {
+            if seg_len == 1 && decoded[seg_start] == b'.' {
+                // ignore '.'
+            } else if seg_len == 2 && decoded[seg_start] == b'.' && decoded[seg_start + 1] == b'.' {
+                return .None // block directory traversal!
+            } else {
+                if out.len > 0 { out.push(b'/') }
+                bytes.extend_from_slice(&mut out, &decoded[seg_start..i])
+            }
+        }
+        i += 1
+        seg_start = i
+    }
+    match bytes.decode(&out) {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
+fn make_etag(size: i64, mtime: i64) -> string {
+    mut out: []u8 = []
+    append_str(&mut out, "W/\"")
+    append_hex_u64(&mut out, u64(size))
+    out.push(b'-')
+    append_hex_u64(&mut out, u64(if mtime < 0 { 0 } else { mtime }))
+    out.push(b'"')
+    bytes.decode(&out).unwrap_or_default()
+}
+
+// Parse HTTP `Range: bytes=start-end` header (single byte range).
+// Returns (ok, range_start, range_end_inclusive).
+fn parse_byte_range(hdr: &[]u8, total_size: i64) -> (bool, i64, i64) {
+    if total_size <= 0 || hdr.len < 7 { return (false, 0, 0) }
+    if !eq_bytes_ci(hdr, 0, 6, "bytes=") { return (false, 0, 0) }
+    // Reject multi-range (comma) -> fallback to full or parse first range cleanly
+    mut dash := -1
+    mut end := hdr.len
+    for i in 6..hdr.len {
+        if hdr[i] == b',' { end = i; break }
+        if hdr[i] == b'-' && dash < 0 { dash = i }
+    }
+    if dash < 0 { return (false, 0, 0) }
+
+    has_start := dash > 6
+    has_end := dash + 1 < end
+
+    if !has_start && !has_end { return (false, 0, 0) }
+
+    if !has_start {
+        // Suffix range: bytes=-N
+        suffix := match parse_i64_ascii(hdr, dash + 1, end - (dash + 1)) {
+            .Some(v) if v > 0 => v,
+            _ => { return (false, 0, 0) },
+        }
+        rstart := if suffix >= total_size { 0 } else { total_size - suffix }
+        return (true, rstart, total_size - 1)
+    }
+
+    rstart := match parse_i64_ascii(hdr, 6, dash - 6) {
+        .Some(v) if v >= 0 => v,
+        _ => { return (false, 0, 0) },
+    }
+    if rstart >= total_size { return (false, 0, 0) }
+
+    if !has_end {
+        return (true, rstart, total_size - 1)
+    }
+
+    mut rend := match parse_i64_ascii(hdr, dash + 1, end - (dash + 1)) {
+        .Some(v) if v >= 0 => v,
+        _ => { return (false, 0, 0) },
+    }
+    if rend < rstart { return (false, 0, 0) }
+    if rend >= total_size { rend = total_size - 1 }
+    (true, rstart, rend)
+}
+
+// ---------------------------------------------------------------------------
+// Worker-local flat hot-file cache (SoA arrays, zero locks!)
+// ---------------------------------------------------------------------------
+
+const MAX_CACHE_ENTRIES: i32 = 64
+const MAX_CACHED_FILE_BYTES: i64 = 262144 // 256 KiB
+
+pub struct StaticCache {
+    paths: []string,
+    etags: []string,
+    mimes: []string,
+    mtimes: []i64,
+    sizes: []i64,
+    datas: [][]u8,
+    next_evict: i32,
+}
+
+impl StaticCache {
+    pub fn new() -> Self {
+        Self {
+            paths: [],
+            etags: [],
+            mimes: [],
+            mtimes: [],
+            sizes: [],
+            datas: [],
+            next_evict: 0,
+        }
+    }
+
+    fn find(&self, full_path: &str) -> i32 {
+        for i in 0..self.paths.len {
+            if self.paths[i].as_str() == full_path { return i }
+        }
+        -1
+    }
+
+    fn put(
+        &mut self,
+        full_path: &str,
+        etag: &str,
+        mime: &str,
+        mtime: i64,
+        size: i64,
+        move data: []u8,
+    ) {
+        idx := self.find(full_path)
+        if idx >= 0 {
+            self.etags[idx] = etag.clone()
+            self.mimes[idx] = mime.clone()
+            self.mtimes[idx] = mtime
+            self.sizes[idx] = size
+            self.datas[idx] = move data
+            return
+        }
+        if self.paths.len < MAX_CACHE_ENTRIES {
+            self.paths.push(full_path.clone())
+            self.etags.push(etag.clone())
+            self.mimes.push(mime.clone())
+            self.mtimes.push(mtime)
+            self.sizes.push(size)
+            self.datas.push(move data)
+        } else {
+            ev := self.next_evict
+            self.next_evict = (ev + 1) % MAX_CACHE_ENTRIES
+            self.paths[ev] = full_path.clone()
+            self.etags[ev] = etag.clone()
+            self.mimes[ev] = mime.clone()
+            self.mtimes[ev] = mtime
+            self.sizes[ev] = size
+            self.datas[ev] = move data
+        }
+    }
+}
+
+fn path_matches_prefix(req_path: &[]u8, prefix: &str) -> i32 {
+    if prefix.len == 0 || prefix == "/" {
+        return 0
+    }
+    mut plen := prefix.len
+    while plen > 1 && prefix[plen - 1] == b'/' { plen -= 1 }
+    if req_path.len < plen { return -1 }
+    for i in 0..plen {
+        if req_path[i] != prefix[i] { return -1 }
+    }
+    if req_path.len == plen { return plen }
+    if req_path[plen] == b'/' { return plen }
+    -1
+}
+
+// Try to serve a static file from any registered StaticMount.
+// Returns true if a mount matched and handled the request (200/206/304/403/405/416).
+pub fn try_serve_static(
+    mounts: &[]StaticMount,
+    cache: &mut StaticCache,
+    req: &Request,
+    res: &mut Response,
+) -> bool {
+    if mounts.len == 0 { return false }
+    req_path := req.path_bytes()
+    for m in mounts {
+        off := path_matches_prefix(req_path, m.prefix.as_str())
+        if off < 0 { continue }
+
+        // Only GET and HEAD allowed for static assets
+        meth := req.method()
+        if meth != .Get && meth != .Head {
+            res.header("Allow", "GET, HEAD")
+            res.text(405, "Method Not Allowed")
+            return true
+        }
+
+        empty_rel: [u8; 0] = []
+        rel_raw := if off < req_path.len { &req_path[off..req_path.len] } else { &empty_rel }
+        rel := match sanitize_rel_path(rel_raw) {
+            .Some(r) => r,
+            .None => {
+                res.text(403, "Forbidden")
+                return true
+            },
+        }
+
+        mut full_path := if rel.len == 0 {
+            if m.index_file.len > 0 { f"{m.root_dir}/{m.index_file}" } else { m.root_dir.clone() }
+        } else {
+            f"{m.root_dir}/{rel}"
+        }
+
+        mut meta := sys.metadata(full_path.clone())
+        if !meta.ok { return false }
+        if meta.is_dir {
+            if m.index_file.len == 0 { return false }
+            full_path = f"{full_path}/{m.index_file}"
+            meta = sys.metadata(full_path.clone())
+            if !meta.ok || !meta.is_file { return false }
+        }
+        if !meta.is_file { return false }
+
+        etag := make_etag(meta.size, meta.mtime)
+        mime := mime_type_for_path(full_path.as_str())
+
+        res.header("ETag", etag.as_str())
+        res.header("Accept-Ranges", "bytes")
+        if m.cache_control.len > 0 {
+            res.header("Cache-Control", m.cache_control.as_str())
+        }
+
+        // Conditional GET: If-None-Match -> 304 Not Modified
+        if .Some(inm) := req.header_bytes("If-None-Match") {
+            if eq_bytes_ci(inm, 0, inm.len, etag.as_str()) || eq_bytes_ci(inm, 0, inm.len, "*") {
+                res.empty(304)
+                return true
+            }
+        }
+
+        // Check worker cache or read from disk
+        mut cached_idx := -1
+        if m.enable_cache && meta.size <= MAX_CACHED_FILE_BYTES {
+            cidx := cache.find(full_path.as_str())
+            if cidx >= 0 && cache.mtimes[cidx] == meta.mtime && cache.sizes[cidx] == meta.size {
+                cached_idx = cidx
+            } else {
+                rd := sys.read_u8(full_path.clone())
+                if !rd.ok {
+                    res.text(500, "Failed to read file")
+                    return true
+                }
+                cache.put(full_path.as_str(), etag.as_str(), mime.as_str(), meta.mtime, meta.size, move rd.value)
+                cached_idx = cache.find(full_path.as_str())
+            }
+        }
+
+        if cached_idx >= 0 {
+            file_data := &cache.datas[cached_idx]
+            return serve_file_bytes(req, res, mime.as_str(), file_data)
+        }
+
+        rd := sys.read_u8(full_path.clone())
+        if !rd.ok {
+            res.text(500, "Failed to read file")
+            return true
+        }
+        return serve_file_bytes(req, res, mime.as_str(), &rd.value)
+    }
+    false
+}
+
+fn serve_file_bytes(req: &Request, res: &mut Response, mime: &str, data: &[]u8) -> bool {
+    total := i64(data.len)
+    if .Some(rng_hdr) := req.header_bytes("Range") {
+        (ok, rstart, rend) := parse_byte_range(rng_hdr, total)
+        if !ok {
+            res.header("Content-Range", f"bytes */{total}")
+            res.empty(416)
+            return true
+        }
+        res.header("Content-Range", f"bytes {rstart}-{rend}/{total}")
+        s := i32(rstart)
+        e := i32(rend) + 1
+        res.bytes(206, mime, &data[s..e])
+        return true
+    }
+    res.bytes(200, mime, data)
+    true
+}

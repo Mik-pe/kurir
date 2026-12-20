@@ -1,0 +1,1056 @@
+// kurir.http — Core data-oriented HTTP/1.1 primitives, zero-alloc spans,
+// cookies, query/form/multipart parsers, auth helpers, and fast ASCII/date formatters.
+capability unsafe
+
+import std.base64 as base64
+import std.bytes as bytes
+import std.ffi as ffi
+
+@derive(Eq, Hash)
+pub enum Method {
+    Get,
+    Head,
+    Post,
+    Put,
+    Delete,
+    Patch,
+    Options,
+    Connect,
+    Trace,
+    Other,
+}
+
+impl Method {
+    @inline(always)
+    @no_alloc
+    pub fn bit(&self) -> u16 {
+        match self {
+            .Get => u16(1),
+            .Head => u16(2),
+            .Post => u16(4),
+            .Put => u16(8),
+            .Delete => u16(16),
+            .Patch => u16(32),
+            .Options => u16(64),
+            .Connect => u16(128),
+            .Trace => u16(256),
+            .Other => u16(512),
+        }
+    }
+
+    @inline(always)
+    @no_alloc
+    pub fn index(&self) -> i32 {
+        match self {
+            .Get => 0,
+            .Head => 1,
+            .Post => 2,
+            .Put => 3,
+            .Delete => 4,
+            .Patch => 5,
+            .Options => 6,
+            .Connect => 7,
+            .Trace => 8,
+            .Other => 9,
+        }
+    }
+
+    @inline(always)
+    pub fn as_str(&self) -> string {
+        match self {
+            .Get => "GET",
+            .Head => "HEAD",
+            .Post => "POST",
+            .Put => "PUT",
+            .Delete => "DELETE",
+            .Patch => "PATCH",
+            .Options => "OPTIONS",
+            .Connect => "CONNECT",
+            .Trace => "TRACE",
+            .Other => "OTHER",
+        }
+    }
+}
+
+impl Display for Method {
+    fn str(&self) -> string { self.as_str() }
+}
+
+@derive(Eq)
+pub enum HttpVersion {
+    Http10,
+    Http11,
+}
+
+impl HttpVersion {
+    @inline(always)
+    pub fn as_str(&self) -> string {
+        match self {
+            .Http10 => "HTTP/1.0",
+            .Http11 => "HTTP/1.1",
+        }
+    }
+}
+
+// Compact 8-byte zero-copy span into a contiguous byte slab.
+@derive(Eq)
+pub struct Span {
+    start: u32,
+    len: u32,
+}
+
+impl Span {
+    @inline(always)
+    @no_alloc
+    pub fn empty() -> Self { Self { start: u32(0), len: u32(0) } }
+
+    @inline(always)
+    @no_alloc
+    pub fn new(start: i32, len: i32) -> Self {
+        Self { start: u32(start), len: u32(len) }
+    }
+
+    @inline(always)
+    @no_alloc
+    pub fn is_empty(&self) -> bool { self.len == u32(0) }
+
+    @inline(always)
+    @no_alloc
+    pub fn start_i32(&self) -> i32 { i32(self.start) }
+
+    @inline(always)
+    @no_alloc
+    pub fn len_i32(&self) -> i32 { i32(self.len) }
+
+    @inline(always)
+    @no_alloc
+    pub fn end_i32(&self) -> i32 { i32(self.start) + i32(self.len) }
+
+    @inline(always)
+    @no_alloc
+    pub fn slice(&self, buf: &[]u8) -> &[]u8 from buf {
+        s := i32(self.start)
+        e := s + i32(self.len)
+        &buf[s..e]
+    }
+}
+
+// Compact 16-byte header entry (all offsets into the connection read slab).
+@derive(Eq)
+pub struct HeaderSpan {
+    name: Span,
+    value: Span,
+}
+
+impl HeaderSpan {
+    @inline(always)
+    @no_alloc
+    pub fn empty() -> Self { Self { name: Span::empty(), value: Span::empty() } }
+}
+
+// Extracted route parameter span: name points into router's param_names pool,
+// value points into the connection's read slab.
+@derive(Eq)
+pub struct ParamSpan {
+    name_start: u32,
+    name_len: u32,
+    val_start: u32,
+    val_len: u32,
+}
+
+impl ParamSpan {
+    @inline(always)
+    @no_alloc
+    pub fn empty() -> Self {
+        Self { name_start: u32(0), name_len: u32(0), val_start: u32(0), val_len: u32(0) }
+    }
+}
+
+pub const MAX_PARAMS: i32 = 16
+
+pub struct Params {
+    items: [ParamSpan; 16],
+    count: i32,
+}
+
+impl Params {
+    @inline(always)
+    @no_alloc
+    pub fn empty() -> Self {
+        Self { items: [ParamSpan::empty(); 16], count: 0 }
+    }
+
+    @inline(always)
+    @no_alloc
+    pub fn clear(&mut self) {
+        self.count = 0
+    }
+
+    @inline(always)
+    @no_alloc
+    pub fn push(&mut self, name_start: u32, name_len: u32, val_start: u32, val_len: u32) {
+        if self.count < MAX_PARAMS {
+            self.items[self.count] = ParamSpan {
+                name_start: name_start,
+                name_len: name_len,
+                val_start: val_start,
+                val_len: val_len,
+            }
+            self.count += 1
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fast zero-alloc byte & integer utilities
+// ---------------------------------------------------------------------------
+
+// Two-digit ASCII lookup table for fast integer formatting (2 digits per div/rem).
+const DIGIT_PAIRS: string = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
+
+@inline(always)
+@no_alloc
+pub fn ascii_lower(b: u8) -> u8 {
+    if b >= b'A' && b <= b'Z' { b + u8(32) } else { b }
+}
+
+@inline(always)
+@no_alloc
+pub fn eq_bytes_str(buf: &[]u8, start: i32, len: i32, target: &str) -> bool {
+    if len != target.len { return false }
+    if len == 0 { return true }
+    if start < 0 || start + len > buf.len { return false }
+    unsafe {
+        p := addr_of(&buf[0]).add(usize(start))
+        q := target.as_ptr()
+        mut i := 0
+        while i + 8 <= len {
+            a := p.add(usize(i)).cast<u64>().read_unaligned()
+            b := q.add(usize(i)).cast<u64>().read_unaligned()
+            if a != b { return false }
+            i += 8
+        }
+        while i < len {
+            if p.add(usize(i)).read() != q.add(usize(i)).read() { return false }
+            i += 1
+        }
+    }
+    true
+}
+
+@inline(always)
+@no_alloc
+pub fn eq_slice_str(slice: &[]u8, target: &str) -> bool {
+    eq_bytes_str(slice, 0, slice.len, target)
+}
+
+@inline(always)
+@no_alloc
+pub fn eq_bytes_ci(buf: &[]u8, start: i32, len: i32, target: &str) -> bool {
+    if len != target.len { return false }
+    if len == 0 { return true }
+    if start < 0 || start + len > buf.len { return false }
+    unsafe {
+        p := addr_of(&buf[0]).add(usize(start))
+        q := target.as_ptr()
+        for i in 0..len {
+            a := p.add(usize(i)).read()
+            b := q.add(usize(i)).read()
+            if a != b {
+                la := if a >= b'A' && a <= b'Z' { a + u8(32) } else { a }
+                lb := if b >= b'A' && b <= b'Z' { b + u8(32) } else { b }
+                if la != lb { return false }
+            }
+        }
+    }
+    true
+}
+
+// Fast case-insensitive match when `lower_target` is already guaranteed lowercase ASCII.
+@inline(always)
+@no_alloc
+pub fn eq_bytes_lower_target(buf: &[]u8, start: i32, len: i32, lower_target: &str) -> bool {
+    if len != lower_target.len { return false }
+    if len == 0 { return true }
+    if start < 0 || start + len > buf.len { return false }
+    unsafe {
+        p := addr_of(&buf[0]).add(usize(start))
+        q := lower_target.as_ptr()
+        for i in 0..len {
+            a := p.add(usize(i)).read()
+            b := q.add(usize(i)).read()
+            if a != b {
+                if a < b'A' || a > b'Z' || (a + u8(32)) != b { return false }
+            }
+        }
+    }
+    true
+}
+
+@inline(always)
+@no_alloc
+pub fn contains_ascii_ci(buf: &[]u8, start: i32, len: i32, needle_lower: &str) -> bool {
+    nlen := needle_lower.len
+    if nlen == 0 { return true }
+    if len < nlen || start < 0 || start + len > buf.len { return false }
+    limit := start + len - nlen
+    first := needle_lower[0]
+    mut i := start
+    while i <= limit {
+        b := ascii_lower(buf[i])
+        if b == first && eq_bytes_lower_target(buf, i, nlen, needle_lower) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+@inline(always)
+@no_alloc
+pub fn fnv1a_bytes(buf: &[]u8, start: i32, len: i32) -> u64 {
+    mut h: u64 = u64(14695981039346656037)
+    if len <= 0 { return h }
+    unsafe {
+        p := addr_of(&buf[0]).add(usize(start))
+        for i in 0..len {
+            h = h.bit_xor(u64(p.add(usize(i)).read())).wrapping_mul(u64(1099511628211))
+        }
+    }
+    h
+}
+
+@inline(always)
+@no_alloc
+pub fn fnv1a_str(s: &str) -> u64 {
+    mut h: u64 = u64(14695981039346656037)
+    if s.len <= 0 { return h }
+    unsafe {
+        p := s.as_ptr()
+        for i in 0..s.len {
+            h = h.bit_xor(u64(p.add(usize(i)).read())).wrapping_mul(u64(1099511628211))
+        }
+    }
+    h
+}
+
+@inline(always)
+@no_alloc
+pub fn parse_u64_ascii(buf: &[]u8, start: i32, len: i32) -> Option<u64> {
+    if len <= 0 || len > 20 || start < 0 || start + len > buf.len { return .None }
+    mut val: u64 = u64(0)
+    for i in 0..len {
+        b := buf[start + i]
+        if b < b'0' || b > b'9' { return .None }
+        d := u64(b - b'0')
+        if val > u64(1844674407370955161) { return .None }
+        if val == u64(1844674407370955161) && d > u64(5) { return .None }
+        val = val * u64(10) + d
+    }
+    .Some(val)
+}
+
+@inline(always)
+@no_alloc
+pub fn parse_i64_ascii(buf: &[]u8, start: i32, len: i32) -> Option<i64> {
+    if len <= 0 || start < 0 || start + len > buf.len { return .None }
+    mut neg := false
+    mut off := start
+    mut rem := len
+    if buf[off] == b'-' {
+        neg = true
+        off += 1
+        rem -= 1
+    } else if buf[off] == b'+' {
+        off += 1
+        rem -= 1
+    }
+    if rem <= 0 { return .None }
+    u := match parse_u64_ascii(buf, off, rem) {
+        .Some(v) => v,
+        .None => { return .None },
+    }
+    if neg {
+        if u == u64(9223372036854775808) { return .Some(-9223372036854775807 - 1) }
+        if u > u64(9223372036854775807) { return .None }
+        return .Some(-i64(u))
+    }
+    if u > u64(9223372036854775807) { return .None }
+    .Some(i64(u))
+}
+
+@inline(always)
+pub fn append_str(out: &mut []u8, s: &str) {
+    if s.len <= 0 { return }
+    bytes.append_str(out, s)
+}
+
+@inline(always)
+pub fn append_bytes(out: &mut []u8, src: &[]u8) {
+    if src.len <= 0 { return }
+    bytes.extend_from_slice(out, src)
+}
+
+@inline(always)
+pub fn append_range(out: &mut []u8, src: &[]u8, start: i32, len: i32) {
+    if len <= 0 { return }
+    bytes.extend_from_slice(out, &src[start..(start + len)])
+}
+
+@inline(always)
+pub fn append_u64(out: &mut []u8, value: u64) {
+    if value < u64(10) {
+        out.push(b'0' + u8(value))
+        return
+    }
+    if value < u64(100) {
+        idx := i32(value) * 2
+        out.push(DIGIT_PAIRS[idx])
+        out.push(DIGIT_PAIRS[idx + 1])
+        return
+    }
+    mut tmp: [u8; 24] = [0; 24]
+    mut pos := 24
+    mut v := value
+    while v >= u64(100) {
+        rem := i32(v % u64(100))
+        v = v / u64(100)
+        idx := rem * 2
+        pos -= 2
+        tmp[pos] = DIGIT_PAIRS[idx]
+        tmp[pos + 1] = DIGIT_PAIRS[idx + 1]
+    }
+    if v >= u64(10) {
+        idx := i32(v) * 2
+        pos -= 2
+        tmp[pos] = DIGIT_PAIRS[idx]
+        tmp[pos + 1] = DIGIT_PAIRS[idx + 1]
+    } else {
+        pos -= 1
+        tmp[pos] = b'0' + u8(v)
+    }
+    bytes.extend_from_slice(out, &tmp[pos..24])
+}
+
+@inline(always)
+pub fn append_i64(out: &mut []u8, value: i64) {
+    if value < 0 {
+        out.push(b'-')
+        // Handle i64::MIN safely
+        if value == (-9223372036854775807 - 1) {
+            append_str(out, "9223372036854775808")
+            return
+        }
+        append_u64(out, u64(-value))
+        return
+    }
+    append_u64(out, u64(value))
+}
+
+const HEX_LOWER: string = "0123456789abcdef"
+const HEX_UPPER: string = "0123456789ABCDEF"
+
+@inline(always)
+pub fn append_hex_u64(out: &mut []u8, value: u64) {
+    if value == u64(0) {
+        out.push(b'0')
+        return
+    }
+    mut tmp: [u8; 16] = [0; 16]
+    mut pos := 16
+    mut v := value
+    while v > u64(0) {
+        pos -= 1
+        tmp[pos] = HEX_LOWER[i32(v.bit_and(u64(15)))]
+        v = v.shr(4)
+    }
+    bytes.extend_from_slice(out, &tmp[pos..16])
+}
+
+// ---------------------------------------------------------------------------
+// Zero-alloc IMF-fixdate formatter (RFC 9110 §5.6.7):
+// Writes exact 37 bytes: "Date: Sun, 20 Dec 2026 12:38:40 GMT\r\n"
+// Uses Howard Hinnant's O(1) civil_from_days algorithm.
+// ---------------------------------------------------------------------------
+
+const DAYS_3: string = "SunMonTueWedThuFriSat"
+const MONTHS_3: string = "JanFebMarAprMayJunJulAugSepOctNovDec"
+
+@no_alloc
+pub fn format_http_date_header(unix_secs: i64, out: &mut [u8; 37]) {
+    s := if unix_secs < 0 { 0 } else { unix_secs }
+    days := s / 86400
+    rem := s % 86400
+    hh := i32(rem / 3600)
+    mm := i32((rem % 3600) / 60)
+    ss := i32(rem % 60)
+
+    // 1970-01-01 was Thursday (4)
+    wday := i32((days + 4) % 7)
+
+    // Howard Hinnant civil_from_days
+    z := days + 719468
+    era := if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
+    doe := z - era * 146097
+    yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    mut y := yoe + era * 400
+    doy := doe - (365 * yoe + yoe / 4 - yoe / 100)
+    mp := (5 * doy + 2) / 153
+    dom := i32(doy - (153 * mp + 2) / 5 + 1)
+    mon := i32(if mp < 10 { mp + 3 } else { mp - 9 })
+    if mon <= 2 { y += 1 }
+    year := i32(y)
+
+    // "Date: "
+    out[0] = b'D'; out[1] = b'a'; out[2] = b't'; out[3] = b'e'; out[4] = b':'; out[5] = b' '
+    // Day of week (3 chars) + ", "
+    doff := wday * 3
+    out[6] = DAYS_3[doff]; out[7] = DAYS_3[doff + 1]; out[8] = DAYS_3[doff + 2]
+    out[9] = b','; out[10] = b' '
+    // DD + ' '
+    out[11] = DIGIT_PAIRS[dom * 2]; out[12] = DIGIT_PAIRS[dom * 2 + 1]; out[13] = b' '
+    // Mon (3 chars) + ' '
+    moff := (mon - 1) * 3
+    out[14] = MONTHS_3[moff]; out[15] = MONTHS_3[moff + 1]; out[16] = MONTHS_3[moff + 2]; out[17] = b' '
+    // YYYY + ' '
+    yhi := (year / 100) % 100
+    ylo := year % 100
+    out[18] = DIGIT_PAIRS[yhi * 2]; out[19] = DIGIT_PAIRS[yhi * 2 + 1]
+    out[20] = DIGIT_PAIRS[ylo * 2]; out[21] = DIGIT_PAIRS[ylo * 2 + 1]
+    out[22] = b' '
+    // HH:MM:SS
+    out[23] = DIGIT_PAIRS[hh * 2]; out[24] = DIGIT_PAIRS[hh * 2 + 1]; out[25] = b':'
+    out[26] = DIGIT_PAIRS[mm * 2]; out[27] = DIGIT_PAIRS[mm * 2 + 1]; out[28] = b':'
+    out[29] = DIGIT_PAIRS[ss * 2]; out[30] = DIGIT_PAIRS[ss * 2 + 1]
+    // " GMT\r\n"
+    out[31] = b' '; out[32] = b'G'; out[33] = b'M'; out[34] = b'T'; out[35] = u8(13); out[36] = u8(10)
+}
+
+// ---------------------------------------------------------------------------
+// Pre-baked HTTP/1.1 status lines (zero allocation!)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+pub fn status_line(code: i32) -> string {
+    match code {
+        100 => "HTTP/1.1 100 Continue\r\n",
+        101 => "HTTP/1.1 101 Switching Protocols\r\n",
+        200 => "HTTP/1.1 200 OK\r\n",
+        201 => "HTTP/1.1 201 Created\r\n",
+        202 => "HTTP/1.1 202 Accepted\r\n",
+        204 => "HTTP/1.1 204 No Content\r\n",
+        206 => "HTTP/1.1 206 Partial Content\r\n",
+        301 => "HTTP/1.1 301 Moved Permanently\r\n",
+        302 => "HTTP/1.1 302 Found\r\n",
+        303 => "HTTP/1.1 303 See Other\r\n",
+        304 => "HTTP/1.1 304 Not Modified\r\n",
+        307 => "HTTP/1.1 307 Temporary Redirect\r\n",
+        308 => "HTTP/1.1 308 Permanent Redirect\r\n",
+        400 => "HTTP/1.1 400 Bad Request\r\n",
+        401 => "HTTP/1.1 401 Unauthorized\r\n",
+        403 => "HTTP/1.1 403 Forbidden\r\n",
+        404 => "HTTP/1.1 404 Not Found\r\n",
+        405 => "HTTP/1.1 405 Method Not Allowed\r\n",
+        406 => "HTTP/1.1 406 Not Acceptable\r\n",
+        408 => "HTTP/1.1 408 Request Timeout\r\n",
+        409 => "HTTP/1.1 409 Conflict\r\n",
+        410 => "HTTP/1.1 410 Gone\r\n",
+        411 => "HTTP/1.1 411 Length Required\r\n",
+        412 => "HTTP/1.1 412 Precondition Failed\r\n",
+        413 => "HTTP/1.1 413 Payload Too Large\r\n",
+        414 => "HTTP/1.1 414 URI Too Long\r\n",
+        415 => "HTTP/1.1 415 Unsupported Media Type\r\n",
+        416 => "HTTP/1.1 416 Range Not Satisfiable\r\n",
+        417 => "HTTP/1.1 417 Expectation Failed\r\n",
+        418 => "HTTP/1.1 418 I'm a teapot\r\n",
+        422 => "HTTP/1.1 422 Unprocessable Content\r\n",
+        426 => "HTTP/1.1 426 Upgrade Required\r\n",
+        429 => "HTTP/1.1 429 Too Many Requests\r\n",
+        431 => "HTTP/1.1 431 Request Header Fields Too Large\r\n",
+        500 => "HTTP/1.1 500 Internal Server Error\r\n",
+        501 => "HTTP/1.1 501 Not Implemented\r\n",
+        502 => "HTTP/1.1 502 Bad Gateway\r\n",
+        503 => "HTTP/1.1 503 Service Unavailable\r\n",
+        504 => "HTTP/1.1 504 Gateway Timeout\r\n",
+        505 => "HTTP/1.1 505 HTTP Version Not Supported\r\n",
+        _ => "",
+    }
+}
+
+// Zero-alloc, zero-refcount HTTP/1.1 status line appender.
+@inline(always)
+pub fn append_status_line(out: &mut []u8, code: i32) {
+    if code == 200 {
+        bytes.append_str(out, "HTTP/1.1 200 OK\r\n")
+        return
+    }
+    match code {
+        100 => bytes.append_str(out, "HTTP/1.1 100 Continue\r\n"),
+        101 => bytes.append_str(out, "HTTP/1.1 101 Switching Protocols\r\n"),
+        201 => bytes.append_str(out, "HTTP/1.1 201 Created\r\n"),
+        202 => bytes.append_str(out, "HTTP/1.1 202 Accepted\r\n"),
+        204 => bytes.append_str(out, "HTTP/1.1 204 No Content\r\n"),
+        206 => bytes.append_str(out, "HTTP/1.1 206 Partial Content\r\n"),
+        301 => bytes.append_str(out, "HTTP/1.1 301 Moved Permanently\r\n"),
+        302 => bytes.append_str(out, "HTTP/1.1 302 Found\r\n"),
+        303 => bytes.append_str(out, "HTTP/1.1 303 See Other\r\n"),
+        304 => bytes.append_str(out, "HTTP/1.1 304 Not Modified\r\n"),
+        307 => bytes.append_str(out, "HTTP/1.1 307 Temporary Redirect\r\n"),
+        308 => bytes.append_str(out, "HTTP/1.1 308 Permanent Redirect\r\n"),
+        400 => bytes.append_str(out, "HTTP/1.1 400 Bad Request\r\n"),
+        401 => bytes.append_str(out, "HTTP/1.1 401 Unauthorized\r\n"),
+        403 => bytes.append_str(out, "HTTP/1.1 403 Forbidden\r\n"),
+        404 => bytes.append_str(out, "HTTP/1.1 404 Not Found\r\n"),
+        405 => bytes.append_str(out, "HTTP/1.1 405 Method Not Allowed\r\n"),
+        406 => bytes.append_str(out, "HTTP/1.1 406 Not Acceptable\r\n"),
+        408 => bytes.append_str(out, "HTTP/1.1 408 Request Timeout\r\n"),
+        409 => bytes.append_str(out, "HTTP/1.1 409 Conflict\r\n"),
+        410 => bytes.append_str(out, "HTTP/1.1 410 Gone\r\n"),
+        411 => bytes.append_str(out, "HTTP/1.1 411 Length Required\r\n"),
+        412 => bytes.append_str(out, "HTTP/1.1 412 Precondition Failed\r\n"),
+        413 => bytes.append_str(out, "HTTP/1.1 413 Payload Too Large\r\n"),
+        414 => bytes.append_str(out, "HTTP/1.1 414 URI Too Long\r\n"),
+        415 => bytes.append_str(out, "HTTP/1.1 415 Unsupported Media Type\r\n"),
+        416 => bytes.append_str(out, "HTTP/1.1 416 Range Not Satisfiable\r\n"),
+        417 => bytes.append_str(out, "HTTP/1.1 417 Expectation Failed\r\n"),
+        418 => bytes.append_str(out, "HTTP/1.1 418 I'm a teapot\r\n"),
+        422 => bytes.append_str(out, "HTTP/1.1 422 Unprocessable Content\r\n"),
+        426 => bytes.append_str(out, "HTTP/1.1 426 Upgrade Required\r\n"),
+        429 => bytes.append_str(out, "HTTP/1.1 429 Too Many Requests\r\n"),
+        431 => bytes.append_str(out, "HTTP/1.1 431 Request Header Fields Too Large\r\n"),
+        500 => bytes.append_str(out, "HTTP/1.1 500 Internal Server Error\r\n"),
+        501 => bytes.append_str(out, "HTTP/1.1 501 Not Implemented\r\n"),
+        502 => bytes.append_str(out, "HTTP/1.1 502 Bad Gateway\r\n"),
+        503 => bytes.append_str(out, "HTTP/1.1 503 Service Unavailable\r\n"),
+        504 => bytes.append_str(out, "HTTP/1.1 504 Gateway Timeout\r\n"),
+        505 => bytes.append_str(out, "HTTP/1.1 505 HTTP Version Not Supported\r\n"),
+        _ => {
+            bytes.append_str(out, "HTTP/1.1 ")
+            c := if code < 100 || code > 999 { 500 } else { code }
+            append_u64(out, u64(c))
+            bytes.append_str(out, " Status\r\n")
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-alloc query & cookie scanning + percent encoding/decoding
+// ---------------------------------------------------------------------------
+
+@no_alloc
+pub fn find_query_param(buf: &[]u8, query: Span, key: &str) -> Option<Span> {
+    if query.is_empty() || key.len == 0 { return .None }
+    mut pos := query.start_i32()
+    end := query.end_i32()
+    while pos <= end {
+        mut amp := pos
+        while amp < end && buf[amp] != b'&' { amp += 1 }
+        mut eq := pos
+        while eq < amp && buf[eq] != b'=' { eq += 1 }
+        klen := eq - pos
+        if eq_bytes_str(buf, pos, klen, key) {
+            if eq < amp {
+                return .Some(Span::new(eq + 1, amp - (eq + 1)))
+            }
+            return .Some(Span::new(amp, 0))
+        }
+        if amp >= end { break }
+        pos = amp + 1
+    }
+    .None
+}
+
+@no_alloc
+pub fn find_cookie_in_header(buf: &[]u8, hdr_val: Span, name: &str) -> Option<Span> {
+    if hdr_val.is_empty() || name.len == 0 { return .None }
+    mut pos := hdr_val.start_i32()
+    end := hdr_val.end_i32()
+    while pos < end {
+        while pos < end && (buf[pos] == b' ' || buf[pos] == b'\t' || buf[pos] == b';') {
+            pos += 1
+        }
+        if pos >= end { break }
+        mut semi := pos
+        while semi < end && buf[semi] != b';' { semi += 1 }
+        mut eq := pos
+        while eq < semi && buf[eq] != b'=' { eq += 1 }
+        if eq < semi {
+            mut kend := eq
+            while kend > pos && (buf[kend - 1] == b' ' || buf[kend - 1] == b'\t') { kend -= 1 }
+            if eq_bytes_str(buf, pos, kend - pos, name) {
+                mut vstart := eq + 1
+                while vstart < semi && (buf[vstart] == b' ' || buf[vstart] == b'\t') { vstart += 1 }
+                mut vend := semi
+                while vend > vstart && (buf[vend - 1] == b' ' || buf[vend - 1] == b'\t') { vend -= 1 }
+                if vend - vstart >= 2 && buf[vstart] == b'"' && buf[vend - 1] == b'"' {
+                    vstart += 1
+                    vend -= 1
+                }
+                return .Some(Span::new(vstart, vend - vstart))
+            }
+        }
+        pos = semi + 1
+    }
+    .None
+}
+
+@inline(always)
+@no_alloc
+fn hex_nibble(b: u8) -> i32 {
+    if b >= b'0' && b <= b'9' { return i32(b - b'0') }
+    if b >= b'a' && b <= b'f' { return i32(b - b'a') + 10 }
+    if b >= b'A' && b <= b'F' { return i32(b - b'A') + 10 }
+    -1
+}
+
+pub fn percent_decode_bytes(src: &[]u8, start: i32, len: i32, plus_as_space: bool) -> []u8 {
+    mut out: []u8 = []
+    if len <= 0 { return out }
+    out.reserve(len)
+    end := start + len
+    mut i := start
+    while i < end {
+        b := src[i]
+        if plus_as_space && b == b'+' {
+            out.push(b' ')
+            i += 1
+        } else if b == b'%' && i + 2 < end {
+            hi := hex_nibble(src[i + 1])
+            lo := hex_nibble(src[i + 2])
+            if hi >= 0 && lo >= 0 {
+                out.push(u8(hi.shl(4).bit_or(lo)))
+                i += 3
+            } else {
+                out.push(b)
+                i += 1
+            }
+        } else {
+            out.push(b)
+            i += 1
+        }
+    }
+    out
+}
+
+pub fn percent_decode(src: &[]u8, start: i32, len: i32, plus_as_space: bool) -> string {
+    raw := percent_decode_bytes(src, start, len, plus_as_space)
+    bytes.decode(&raw).unwrap_or_default()
+}
+
+pub fn percent_encode(input: &str) -> string {
+    mut out: []u8 = []
+    out.reserve(input.len)
+    for i in 0..input.len {
+        b := input[i]
+        unreserved := (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') ||
+            (b >= b'0' && b <= b'9') || b == b'-' || b == b'_' || b == b'.' || b == b'~'
+        if unreserved {
+            out.push(b)
+        } else {
+            out.push(b'%')
+            out.push(HEX_UPPER[i32(b.shr(4).bit_and(u8(15)))])
+            out.push(HEX_UPPER[i32(b.bit_and(u8(15)))])
+        }
+    }
+    bytes.decode(&out).unwrap_or_default()
+}
+
+pub fn escape_html(input: &str) -> string {
+    mut out: []u8 = []
+    out.reserve(input.len)
+    for i in 0..input.len {
+        b := input[i]
+        if b == b'&' { append_str(&mut out, "&amp;") }
+        else if b == b'<' { append_str(&mut out, "&lt;") }
+        else if b == b'>' { append_str(&mut out, "&gt;") }
+        else if b == b'"' { append_str(&mut out, "&quot;") }
+        else if b == b'\'' { append_str(&mut out, "&#39;") }
+        else { out.push(b) }
+    }
+    bytes.decode(&out).unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
+// Cookies (RFC 6265)
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub enum SameSite {
+    Unset,
+    Lax,
+    Strict,
+    None,
+}
+
+pub struct SetCookie {
+    name: string,
+    value: string,
+    path: string,
+    domain: string,
+    max_age: Option<i64>,
+    http_only: bool,
+    secure: bool,
+    same_site: SameSite,
+}
+
+impl SetCookie {
+    pub fn new(name: &str, value: &str) -> Self {
+        Self {
+            name: name.clone(),
+            value: value.clone(),
+            path: "/",
+            domain: "",
+            max_age: .None,
+            http_only: true,
+            secure: false,
+            same_site: .Lax,
+        }
+    }
+
+    pub fn with_path(move mut self, path: &str) -> Self {
+        self.path = path.clone()
+        self
+    }
+
+    pub fn with_domain(move mut self, domain: &str) -> Self {
+        self.domain = domain.clone()
+        self
+    }
+
+    pub fn with_max_age(move mut self, secs: i64) -> Self {
+        self.max_age = .Some(secs)
+        self
+    }
+
+    pub fn with_http_only(move mut self, v: bool) -> Self {
+        self.http_only = v
+        self
+    }
+
+    pub fn with_secure(move mut self, v: bool) -> Self {
+        self.secure = v
+        self
+    }
+
+    pub fn with_same_site(move mut self, s: SameSite) -> Self {
+        self.same_site = s
+        self
+    }
+
+    pub fn append_header(&self, out: &mut []u8) {
+        append_str(out, "Set-Cookie: ")
+        append_str(out, self.name.as_str())
+        out.push(b'=')
+        append_str(out, self.value.as_str())
+        if self.path.len > 0 {
+            append_str(out, "; Path=")
+            append_str(out, self.path.as_str())
+        }
+        if self.domain.len > 0 {
+            append_str(out, "; Domain=")
+            append_str(out, self.domain.as_str())
+        }
+        if .Some(age) := self.max_age {
+            append_str(out, "; Max-Age=")
+            append_i64(out, age)
+        }
+        if self.http_only {
+            append_str(out, "; HttpOnly")
+        }
+        if self.secure {
+            append_str(out, "; Secure")
+        }
+        match self.same_site {
+            .Lax => append_str(out, "; SameSite=Lax"),
+            .Strict => append_str(out, "; SameSite=Strict"),
+            .None => append_str(out, "; SameSite=None"),
+            .Unset => {},
+        }
+        out.push(u8(13))
+        out.push(u8(10))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Auth helpers (Bearer & Basic)
+// ---------------------------------------------------------------------------
+
+@no_alloc
+pub fn parse_bearer_span(buf: &[]u8, hdr: Span) -> Option<Span> {
+    if hdr.len_i32() <= 7 { return .None }
+    s := hdr.start_i32()
+    if !eq_bytes_lower_target(buf, s, 7, "bearer ") { return .None }
+    mut tok_start := s + 7
+    end := hdr.end_i32()
+    while tok_start < end && buf[tok_start] == b' ' { tok_start += 1 }
+    if tok_start >= end { return .None }
+    .Some(Span::new(tok_start, end - tok_start))
+}
+
+pub fn parse_basic_auth(buf: &[]u8, hdr: Span) -> Option<(string, string)> {
+    if hdr.len_i32() <= 6 { return .None }
+    s := hdr.start_i32()
+    if !eq_bytes_lower_target(buf, s, 6, "basic ") { return .None }
+    mut bstart := s + 6
+    end := hdr.end_i32()
+    while bstart < end && buf[bstart] == b' ' { bstart += 1 }
+    if bstart >= end { return .None }
+    b64 := match bytes.decode_range(buf, bstart, end) {
+        .Ok(v) => v,
+        .Err(_) => { return .None },
+    }
+    dec_res := base64.decode(b64)
+    if !dec_res.ok { return .None }
+    decoded := &dec_res.value
+    mut colon := -1
+    for i in 0..decoded.len {
+        if decoded[i] == b':' { colon = i; break }
+    }
+    if colon < 0 { return .None }
+    user := bytes.decode_range(decoded, 0, colon).unwrap_or_default()
+    pass := bytes.decode_range(decoded, colon + 1, decoded.len).unwrap_or_default()
+    .Some((user, pass))
+}
+
+// ---------------------------------------------------------------------------
+// Multipart/form-data parser (RFC 7578) — zero-copy data spans!
+// ---------------------------------------------------------------------------
+
+pub struct MultipartPart {
+    name: string,
+    filename: Option<string>,
+    content_type: string,
+    data_start: i32,
+    data_len: i32,
+}
+
+impl MultipartPart {
+    pub fn data(&self, body: &[]u8) -> &[]u8 from body {
+        &body[self.data_start..(self.data_start + self.data_len)]
+    }
+}
+
+fn find_bytes_subslice(haystack: &[]u8, start: i32, needle: &[]u8) -> i32 {
+    nlen := needle.len
+    if nlen == 0 { return start }
+    if start < 0 || haystack.len - start < nlen { return -1 }
+    first := needle[0]
+    limit := haystack.len - nlen
+    mut i := start
+    while i <= limit {
+        if haystack[i] == first {
+            mut matched := true
+            for j in 1..nlen {
+                if haystack[i + j] != needle[j] {
+                    matched = false
+                    break
+                }
+            }
+            if matched { return i }
+        }
+        i += 1
+    }
+    -1
+}
+
+fn extract_quoted_attr(line: &[]u8, attr_eq: &str) -> Option<string> {
+    alen := attr_eq.len
+    mut i := 0
+    while i + alen <= line.len {
+        if eq_bytes_lower_target(line, i, alen, attr_eq) {
+            mut p := i + alen
+            if p < line.len && line[p] == b'"' {
+                p += 1
+                mut end := p
+                while end < line.len && line[end] != b'"' { end += 1 }
+                return .Some(bytes.decode_range(line, p, end).unwrap_or_default())
+            } else {
+                mut end := p
+                while end < line.len && line[end] != b';' && line[end] != b' ' { end += 1 }
+                return .Some(bytes.decode_range(line, p, end).unwrap_or_default())
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn parse_multipart(content_type: &[]u8, body: &[]u8) -> Result<[]MultipartPart, string> {
+    boundary_str := match extract_quoted_attr(content_type, "boundary=") {
+        .Some(b) if b.len > 0 => b,
+        _ => { return .Err("missing multipart boundary") },
+    }
+    mut delim: []u8 = []
+    append_str(&mut delim, "--")
+    append_str(&mut delim, boundary_str.as_str())
+
+    mut parts: []MultipartPart = []
+    mut pos := find_bytes_subslice(body, 0, &delim)
+    if pos < 0 { return .Err("multipart boundary not found in body") }
+
+    while pos >= 0 {
+        pos += delim.len
+        // Check closing "--"
+        if pos + 2 <= body.len && body[pos] == b'-' && body[pos + 1] == b'-' {
+            break
+        }
+        // Skip CRLF after boundary
+        if pos + 2 <= body.len && body[pos] == u8(13) && body[pos + 1] == u8(10) {
+            pos += 2
+        } else if pos < body.len && body[pos] == u8(10) {
+            pos += 1
+        } else {
+            return .Err("malformed multipart boundary delimiter")
+        }
+
+        // Find end of part headers (\r\n\r\n)
+        hdr_end := match bytes.find_double_crlf(body, pos, body.len) {
+            .Some(idx) => idx,
+            .None => { return .Err("unterminated multipart headers") },
+        }
+
+        mut name := ""
+        mut filename: Option<string> = .None
+        mut ptype := "text/plain"
+
+        // Scan part header lines
+        mut hpos := pos
+        while hpos < hdr_end {
+            line_end := match bytes.find_crlf(body, hpos, hdr_end) {
+                .Some(idx) => idx,
+                .None => hdr_end,
+            }
+            line := &body[hpos..line_end]
+            if line.len > 20 && eq_bytes_lower_target(body, hpos, 20, "content-disposition:") {
+                if .Some(n) := extract_quoted_attr(line, "name=") { name = n }
+                if .Some(fn_str) := extract_quoted_attr(line, "filename=") { filename = .Some(fn_str) }
+            } else if line.len > 13 && eq_bytes_lower_target(body, hpos, 13, "content-type:") {
+                mut vs := hpos + 13
+                while vs < line_end && (body[vs] == b' ' || body[vs] == b'\t') { vs += 1 }
+                ptype = bytes.decode_range(body, vs, line_end).unwrap_or_default()
+            }
+            hpos = line_end + 2
+        }
+
+        data_start := hdr_end + 4
+        next_b := find_bytes_subslice(body, data_start, &delim)
+        if next_b < 0 { return .Err("unterminated multipart body") }
+
+        mut data_end := next_b
+        if data_end >= data_start + 2 && body[data_end - 2] == u8(13) && body[data_end - 1] == u8(10) {
+            data_end -= 2
+        } else if data_end >= data_start + 1 && body[data_end - 1] == u8(10) {
+            data_end -= 1
+        }
+
+        parts.push(MultipartPart {
+            name: name,
+            filename: filename,
+            content_type: ptype,
+            data_start: data_start,
+            data_len: data_end - data_start,
+        })
+        pos = next_b
+    }
+    .Ok(parts)
+}

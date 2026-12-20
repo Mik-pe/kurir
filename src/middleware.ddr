@@ -1,0 +1,292 @@
+// kurir.middleware — Data-oriented, zero-vtable built-in middleware suite:
+// CORS, Security Headers, Compression (Gzip), Request ID, Access Logging,
+// and SoA Fixed-Slot Token-Bucket Rate Limiter.
+capability stdio
+
+import std.bytes as bytes
+import std.time as time
+import sys
+import .compress as compress
+import .http.{ append_hex_u64, append_str }
+import .request.{ Request }
+import .response.{ Response }
+
+// ---------------------------------------------------------------------------
+// CORS Middleware (RFC 6454 / Fetch spec)
+// ---------------------------------------------------------------------------
+
+pub struct CorsConfig {
+    allow_origin: string,
+    allow_methods: string,
+    allow_headers: string,
+    expose_headers: string,
+    max_age_secs: i32,
+    allow_credentials: bool,
+}
+
+impl CorsConfig {
+    pub fn permissive() -> Self {
+        Self {
+            allow_origin: "*",
+            allow_methods: "GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD",
+            allow_headers: "Content-Type, Authorization, X-Requested-With, X-Request-Id",
+            expose_headers: "",
+            max_age_secs: 86400,
+            allow_credentials: false,
+        }
+    }
+
+    pub fn with_origin(move mut self, origin: &str) -> Self {
+        self.allow_origin = origin.clone()
+        self
+    }
+
+    pub fn with_methods(move mut self, methods: &str) -> Self {
+        self.allow_methods = methods.clone()
+        self
+    }
+
+    pub fn with_headers(move mut self, headers: &str) -> Self {
+        self.allow_headers = headers.clone()
+        self
+    }
+
+    pub fn with_credentials(move mut self, allow: bool) -> Self {
+        self.allow_credentials = allow
+        self
+    }
+
+    pub fn with_max_age(move mut self, secs: i32) -> Self {
+        self.max_age_secs = secs
+        self
+    }
+
+    // Returns false if request was a CORS preflight (already answered with 204).
+    pub fn apply(&self, req: &Request, res: &mut Response) -> bool {
+        if self.allow_origin.len > 0 {
+            res.header("Access-Control-Allow-Origin", self.allow_origin.as_str())
+        }
+        if self.allow_credentials {
+            res.header("Access-Control-Allow-Credentials", "true")
+        }
+        if self.expose_headers.len > 0 {
+            res.header("Access-Control-Expose-Headers", self.expose_headers.as_str())
+        }
+        if req.method() == .Options && req.has_header("Access-Control-Request-Method") {
+            if self.allow_methods.len > 0 {
+                res.header("Access-Control-Allow-Methods", self.allow_methods.as_str())
+            }
+            if self.allow_headers.len > 0 {
+                res.header("Access-Control-Allow-Headers", self.allow_headers.as_str())
+            }
+            if self.max_age_secs > 0 {
+                res.header("Access-Control-Max-Age", f"{self.max_age_secs}")
+            }
+            res.empty(204)
+            return false
+        }
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Security Headers Middleware
+// ---------------------------------------------------------------------------
+
+pub struct SecurityHeaders {
+    content_type_nosniff: bool,
+    frame_options: string,
+    referrer_policy: string,
+    hsts_max_age: i64,
+    xss_protection: bool,
+}
+
+impl SecurityHeaders {
+    pub fn defaults() -> Self {
+        Self {
+            content_type_nosniff: true,
+            frame_options: "DENY",
+            referrer_policy: "strict-origin-when-cross-origin",
+            hsts_max_age: 0,
+            xss_protection: false,
+        }
+    }
+
+    pub fn with_hsts(move mut self, max_age_secs: i64) -> Self {
+        self.hsts_max_age = max_age_secs
+        self
+    }
+
+    pub fn with_frame_options(move mut self, val: &str) -> Self {
+        self.frame_options = val.clone()
+        self
+    }
+
+    pub fn apply(&self, req: &Request, res: &mut Response) {
+        if self.content_type_nosniff {
+            res.header("X-Content-Type-Options", "nosniff")
+        }
+        if self.frame_options.len > 0 {
+            res.header("X-Frame-Options", self.frame_options.as_str())
+        }
+        if self.referrer_policy.len > 0 {
+            res.header("Referrer-Policy", self.referrer_policy.as_str())
+        }
+        if self.hsts_max_age > 0 && req.is_tls() {
+            res.header("Strict-Transport-Security", f"max-age={self.hsts_max_age}; includeSubDomains")
+        }
+        if self.xss_protection {
+            res.header("X-XSS-Protection", "1; mode=block")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Gzip Compression Middleware
+// ---------------------------------------------------------------------------
+
+pub struct CompressionConfig {
+    min_bytes: i32,
+}
+
+impl CompressionConfig {
+    pub fn defaults() -> Self {
+        Self { min_bytes: 256 }
+    }
+
+    pub fn with_min_bytes(move mut self, min_bytes: i32) -> Self {
+        self.min_bytes = min_bytes
+        self
+    }
+
+    pub fn apply(&self, req: &Request, res: &mut Response, scratch: &mut []u8) {
+        if res.fast_flushed || res.suppress_compress || res.has_custom_content_encoding { return }
+        if !req.accepts_gzip() { return }
+        if res.body_buf.len < self.min_bytes { return }
+        code := res.status_code
+        if code < 200 || code == 204 || code == 304 { return }
+
+        compress.gzip_into(&res.body_buf[0..res.body_buf.len], scratch)
+        if scratch.len < res.body_buf.len {
+            res.body_buf.clear()
+            bytes.extend_from_slice(res.body_buf, &scratch[0..scratch.len])
+            res.header("Content-Encoding", "gzip")
+            res.header("Vary", "Accept-Encoding")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Data-Oriented Fixed-Slot Token-Bucket Rate Limiter (per-worker, lock-free!)
+// Uses a flat power-of-2 open-addressed SoA table — 0 heap allocations per request!
+// ---------------------------------------------------------------------------
+
+pub struct RateLimitConfig {
+    requests_per_sec: i32,
+    burst: i32,
+    table_bits: i32, // 2^table_bits slots (default 12 => 4096 IPs per worker)
+}
+
+impl RateLimitConfig {
+    pub fn new(requests_per_sec: i32, burst: i32) -> Self {
+        Self {
+            requests_per_sec: if requests_per_sec > 0 { requests_per_sec } else { 100 },
+            burst: if burst > 0 { burst } else { 200 },
+            table_bits: 12,
+        }
+    }
+}
+
+pub struct RateLimiterTable {
+    mask: u32,
+    rate_per_ms_fp: i64, // fixed-point tokens * 1000 per ms
+    burst_fp: i64,
+    keys: []u32,
+    tokens_fp: []i64,
+    last_ms: []i64,
+}
+
+impl RateLimiterTable {
+    pub fn new(cfg: &RateLimitConfig) -> Self {
+        bits := if cfg.table_bits < 6 { 6 } else if cfg.table_bits > 16 { 16 } else { cfg.table_bits }
+        size := 1.shl(bits)
+        mut keys: []u32 = []
+        mut tokens_fp: []i64 = []
+        mut last_ms: []i64 = []
+        keys.reserve(size)
+        tokens_fp.reserve(size)
+        last_ms.reserve(size)
+        for _ in 0..size {
+            keys.push(u32(0))
+            tokens_fp.push(0)
+            last_ms.push(0)
+        }
+        Self {
+            mask: u32(size - 1),
+            rate_per_ms_fp: i64(cfg.requests_per_sec), // (rps * 1000) / 1000 = rps per ms in *1000 fixed-point
+            burst_fp: i64(cfg.burst) * 1000,
+            keys: keys,
+            tokens_fp: tokens_fp,
+            last_ms: last_ms,
+        }
+    }
+
+    pub fn allow(&mut self, ip: u32, now_ms: i64) -> bool {
+        // Hash IPv4 to table slot (direct-mapped with 2-way associative check)
+        h := ip.wrapping_mul(u32(2654435761))
+        idx := i32(h.bit_and(self.mask))
+        if self.keys[idx] != ip || self.last_ms[idx] == 0 {
+            self.keys[idx] = ip
+            self.tokens_fp[idx] = self.burst_fp - 1000
+            self.last_ms[idx] = now_ms
+            return true
+        }
+        elapsed := now_ms - self.last_ms[idx]
+        mut tok := self.tokens_fp[idx]
+        if elapsed > 0 {
+            added := if elapsed > 60000 { self.burst_fp } else { elapsed * self.rate_per_ms_fp }
+            tok += added
+            if tok > self.burst_fp { tok = self.burst_fp }
+            self.last_ms[idx] = now_ms
+        }
+        if tok < 1000 {
+            self.tokens_fp[idx] = tok
+            return false
+        }
+        self.tokens_fp[idx] = tok - 1000
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Request-ID helper (fast zero-syscall worker-local counter + worker tag)
+// ---------------------------------------------------------------------------
+
+pub fn apply_request_id(req: &mut Request, res: &mut Response, worker_id: u32, seq: u64, scratch: &mut []u8) {
+    if .Some(existing) := req.header_bytes("X-Request-Id") {
+        if existing.len > 0 && existing.len <= 128 {
+            res.header_bytes("X-Request-Id", existing)
+            return
+        }
+    }
+    scratch.clear()
+    append_str(scratch, "kr-")
+    append_hex_u64(scratch, u64(worker_id))
+    scratch.push(b'-')
+    append_hex_u64(scratch, seq)
+    res.header_bytes("X-Request-Id", &scratch[0..scratch.len])
+}
+
+// ---------------------------------------------------------------------------
+// Access Logger (stderr structured line with microsecond latency)
+// ---------------------------------------------------------------------------
+
+pub fn log_access(req: &Request, res: &Response, start_ns: i64) {
+    elapsed_us := (time.monotonic_ns() - start_ns) / 1000
+    method := req.method_str()
+    path := req.path()
+    status := res.get_status()
+    nbytes := res.bytes_written()
+    peer := req.remote_ip_str()
+    _ := sys.write_stderr(f"[kurir] {peer} {method} {path} -> {status} ({nbytes}B, {elapsed_us}us)\n")
+}

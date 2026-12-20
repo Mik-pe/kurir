@@ -1,0 +1,73 @@
+// Full-featured kurir API example: JSON, params, groups, CORS, gzip, cookies, SSE, WebSockets, TLS.
+capability network, filesystem, stdio, unsafe
+
+import std.json as json
+import ..src.lib as kurir
+import ..src.lib.{
+    CompressionConfig, CorsConfig, Request, Response, Router,
+    SecurityHeaders, Server, ServerConfig, SetCookie,
+}
+
+@derive(Encode, Decode)
+struct Item {
+    id: i64,
+    name: string,
+}
+
+fn health(_req: &mut Request, res: &mut Response) {
+    res.json_raw(200, "{\"status\":\"ok\"}")
+}
+
+fn get_item(req: &mut Request, res: &mut Response) {
+    id := req.param_i64("id").unwrap_or(0)
+    res.json(200, &Item { id: id, name: f"item-{id}" })
+}
+
+fn create_item(req: &mut Request, res: &mut Response) {
+    match req.json<Item>() {
+        .Ok(item) => {
+            cookie := SetCookie::new("last_item", item.name.as_str())
+                .with_same_site(.Lax)
+                .with_max_age(3600)
+            res.set_cookie(&cookie)
+            res.json(201, &item)
+        },
+        .Err(err) => res.text(400, err.as_str()),
+    }
+}
+
+fn events(_req: &mut Request, res: &mut Response) {
+    res.sse_event("tick", "{\"seq\":1}", "1")
+    res.sse_event("tick", "{\"seq\":2}", "2")
+}
+
+fn ws_echo(_conn_id: u64, _is_binary: bool, payload: &[]u8, reply: &mut []u8) -> bool {
+    mut msg := "echo: "
+    // Echo text frame back
+    _ := msg
+    kurir.encode_server_frame(kurir.WS_OP_TEXT, payload, reply)
+    true
+}
+
+fn api_v1(r: &mut Router) {
+    _ := r.get("/items/:id", get_item)
+    _ := r.post("/items", create_item)
+}
+
+fn main() {
+    mut router := Router::new()
+    _ := router.with_cors(CorsConfig::permissive())
+    _ := router.with_security_headers(SecurityHeaders::defaults())
+    _ := router.with_compression(CompressionConfig::defaults())
+    _ := router.with_request_id(true)
+    _ := router.with_access_log(true)
+
+    _ := router.get("/health", health)
+    _ := router.get("/events", events)
+    _ := router.group("/api/v1", api_v1)
+    _ := router.ws("/ws", ws_echo)
+
+    cfg := ServerConfig::bind("127.0.0.1", u16(8080))
+    print("kurir full API listening on http://127.0.0.1:8080\n")
+    Server::new(move cfg, &router).serve().unwrap()
+}

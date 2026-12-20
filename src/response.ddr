@@ -1,0 +1,487 @@
+// kurir.response — Zero-alloc slab-backed HTTP/1.1 Response writer.
+// Supports single-pass direct writes straight into the connection write slab
+// (0 allocs, 0 extra body copies, 0 atomic RC ops) plus incremental streaming,
+// JSON, cookies, SSE (Server-Sent Events), gzip compression hooks, and WebSocket upgrades.
+capability unsafe
+
+import std.bytes as bytes
+import std.ffi as ffi
+import std.json as json
+import .http.{
+    SetCookie, append_bytes, append_i64, append_status_line, append_str, append_u64,
+}
+
+const DIGIT_PAIRS_R: string = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
+
+@inline(always)
+unsafe fn copy_str_raw(dst: *mut u8, off: i32, s: &str) -> i32 {
+    if s.len > 0 {
+        ffi.copy_bytes(dst.add(usize(off)), s.as_ptr(), usize(s.len))
+    }
+    off + s.len
+}
+
+@inline(always)
+unsafe fn copy_slice_raw(dst: *mut u8, off: i32, src: &[]u8) -> i32 {
+    if src.len > 0 {
+        ffi.copy_bytes(dst.add(usize(off)), addr_of(&src[0]), usize(src.len))
+    }
+    off + src.len
+}
+
+@inline(always)
+unsafe fn write_u64_raw(dst: *mut u8, off: i32, value: u64) -> i32 {
+    if value < u64(10) {
+        dst.add(usize(off)).write(b'0' + u8(value))
+        return off + 1
+    }
+    if value < u64(100) {
+        idx := i32(value) * 2
+        dst.add(usize(off)).write(DIGIT_PAIRS_R[idx])
+        dst.add(usize(off + 1)).write(DIGIT_PAIRS_R[idx + 1])
+        return off + 2
+    }
+    mut tmp: [u8; 24] = [u8(0); 24]
+    mut pos := 24
+    mut v := value
+    while v >= u64(100) {
+        rem := i32(v % u64(100))
+        v = v / u64(100)
+        idx := rem * 2
+        pos -= 2
+        tmp[pos] = DIGIT_PAIRS_R[idx]
+        tmp[pos + 1] = DIGIT_PAIRS_R[idx + 1]
+    }
+    if v >= u64(10) {
+        idx := i32(v) * 2
+        pos -= 2
+        tmp[pos] = DIGIT_PAIRS_R[idx]
+        tmp[pos + 1] = DIGIT_PAIRS_R[idx + 1]
+    } else {
+        pos -= 1
+        tmp[pos] = b'0' + u8(v)
+    }
+    n := 24 - pos
+    ffi.copy_bytes(dst.add(usize(off)), addr_of(&tmp[pos]), usize(n))
+    off + n
+}
+
+pub struct Response {
+    status_code: i32,
+    has_custom_ct: bool,
+    has_custom_content_encoding: bool,
+    keep_alive: bool,
+    send_ka_header: bool,
+    head_only: bool,
+    fast_flushed: bool,
+    allow_fast_flush: bool,
+    suppress_compress: bool,
+    is_sse: bool,
+    ws_upgrade_requested: bool,
+    ws_handler_idx: i32,
+    date_hdr: &[]u8,
+    conn_out: &mut []u8,
+    hdr_buf: &mut []u8,
+    body_buf: &mut []u8,
+    bytes_written: i32,
+}
+
+impl Response {
+    @inline(always)
+    pub fn new(
+        keep_alive: bool,
+        send_ka_header: bool,
+        head_only: bool,
+        allow_fast_flush: bool,
+        date_hdr: &[]u8,
+        conn_out: &mut []u8,
+        hdr_buf: &mut []u8,
+        body_buf: &mut []u8,
+    ) -> Self from(date_hdr, conn_out, hdr_buf, body_buf) {
+        if hdr_buf.len > 0 { hdr_buf.clear() }
+        if body_buf.len > 0 { body_buf.clear() }
+        Self {
+            status_code: 200,
+            has_custom_ct: false,
+            has_custom_content_encoding: false,
+            keep_alive: keep_alive,
+            send_ka_header: send_ka_header,
+            head_only: head_only,
+            fast_flushed: false,
+            allow_fast_flush: allow_fast_flush,
+            suppress_compress: false,
+            is_sse: false,
+            ws_upgrade_requested: false,
+            ws_handler_idx: -1,
+            date_hdr: date_hdr,
+            conn_out: conn_out,
+            hdr_buf: hdr_buf,
+            body_buf: body_buf,
+            bytes_written: 0,
+        }
+    }
+
+    @inline(always)
+    pub fn status(&mut self, code: i32) {
+        self.status_code = code
+    }
+
+    @inline(always)
+    pub fn get_status(&self) -> i32 { self.status_code }
+
+    @inline(always)
+    pub fn set_keep_alive(&mut self, ka: bool) {
+        self.keep_alive = ka
+    }
+
+    @inline(always)
+    pub fn no_compress(&mut self) {
+        self.suppress_compress = true
+    }
+
+    @inline(always)
+    pub fn is_fast_flushed(&self) -> bool { self.fast_flushed }
+
+    @inline(always)
+    pub fn body_len(&self) -> i32 { self.body_buf.len }
+
+    @inline(always)
+    pub fn bytes_written(&self) -> i32 { self.bytes_written }
+
+    @inline(always)
+    pub fn header(&mut self, name: &str, value: &str) {
+        append_str(self.hdr_buf, name)
+        append_str(self.hdr_buf, ": ")
+        append_str(self.hdr_buf, value)
+        self.hdr_buf.push(u8(13))
+        self.hdr_buf.push(u8(10))
+        if name.len == 12 && (name[0] == b'C' || name[0] == b'c') && (name[8] == b'T' || name[8] == b't') {
+            self.has_custom_ct = true
+        } else if name.len == 16 && (name[0] == b'C' || name[0] == b'c') && (name[8] == b'E' || name[8] == b'e') {
+            self.has_custom_content_encoding = true
+        }
+    }
+
+    @inline(always)
+    pub fn header_bytes(&mut self, name: &str, value: &[]u8) {
+        append_str(self.hdr_buf, name)
+        append_str(self.hdr_buf, ": ")
+        append_bytes(self.hdr_buf, value)
+        self.hdr_buf.push(u8(13))
+        self.hdr_buf.push(u8(10))
+    }
+
+    @inline(always)
+    pub fn content_type(&mut self, ct: &str) {
+        self.header("Content-Type", ct)
+        self.has_custom_ct = true
+    }
+
+    pub fn set_cookie(&mut self, cookie: &SetCookie) {
+        cookie.append_header(self.hdr_buf)
+    }
+
+    // --- Direct single-pass slab emitters (0 allocations, 1 copy, 1 extend!) ---
+
+    @inline(always)
+    fn emit_direct(&mut self, code: i32, ct: &str, body_bytes: &[]u8) {
+        self.status_code = code
+        if self.allow_fast_flush && !self.fast_flushed && !self.is_sse && !self.ws_upgrade_requested {
+            // Ultra-fast single-buffer assembly for standard 200 OK with no custom headers!
+            if code == 200 && self.hdr_buf.len == 0 && self.keep_alive && !self.send_ka_header && !self.head_only && body_bytes.len <= 256 {
+                mut frame: [u8; 512] = [u8(0); 512]
+                unsafe {
+                    p := addr_of(&mut frame[0])
+                    mut off := copy_str_raw(p, 0, "HTTP/1.1 200 OK\r\n")
+                    off = copy_slice_raw(p, off, self.date_hdr)
+                    if ct.len > 0 {
+                        off = copy_str_raw(p, off, "Content-Type: ")
+                        off = copy_str_raw(p, off, ct)
+                        p.add(usize(off)).write(u8(13))
+                        p.add(usize(off + 1)).write(u8(10))
+                        off += 2
+                    }
+                    off = copy_str_raw(p, off, "Content-Length: ")
+                    off = write_u64_raw(p, off, u64(body_bytes.len))
+                    p.add(usize(off)).write(u8(13))
+                    p.add(usize(off + 1)).write(u8(10))
+                    p.add(usize(off + 2)).write(u8(13))
+                    p.add(usize(off + 3)).write(u8(10))
+                    off += 4
+                    off = copy_slice_raw(p, off, body_bytes)
+                    bytes.extend_from_slice(self.conn_out, &frame[0..off])
+                    self.bytes_written = off
+                }
+                self.fast_flushed = true
+                return
+            }
+
+            before := self.conn_out.len
+            append_status_line(self.conn_out, code)
+            if self.date_hdr.len > 0 {
+                append_bytes(self.conn_out, self.date_hdr)
+            }
+            if self.hdr_buf.len > 0 {
+                append_bytes(self.conn_out, &self.hdr_buf[0..self.hdr_buf.len])
+            }
+            if !self.has_custom_ct && ct.len > 0 {
+                append_str(self.conn_out, "Content-Type: ")
+                append_str(self.conn_out, ct)
+                self.conn_out.push(u8(13))
+                self.conn_out.push(u8(10))
+            }
+            if code != 204 && code != 304 && code >= 200 {
+                append_str(self.conn_out, "Content-Length: ")
+                append_u64(self.conn_out, u64(body_bytes.len))
+                self.conn_out.push(u8(13))
+                self.conn_out.push(u8(10))
+            }
+            if !self.keep_alive {
+                append_str(self.conn_out, "Connection: close\r\n")
+            } else if self.send_ka_header {
+                append_str(self.conn_out, "Connection: keep-alive\r\n")
+            }
+            self.conn_out.push(u8(13))
+            self.conn_out.push(u8(10))
+            if !self.head_only && code != 204 && code != 304 && code >= 200 && body_bytes.len > 0 {
+                append_bytes(self.conn_out, body_bytes)
+            }
+            self.bytes_written = self.conn_out.len - before
+            self.fast_flushed = true
+            return
+        }
+        // Buffered path (when post-middlewares like gzip or logger inspect/transform body)
+        if !self.has_custom_ct && ct.len > 0 {
+            self.content_type(ct)
+        }
+        self.body_buf.clear()
+        if body_bytes.len > 0 {
+            append_bytes(self.body_buf, body_bytes)
+        }
+    }
+
+    // Zero-alloc 3-part single-pass emitter (ideal for dynamic routes like `/users/:id`!).
+    @inline(always)
+    pub fn send_parts3(&mut self, code: i32, ct: &str, p1: &str, p2: &[]u8, p3: &str) {
+        self.status_code = code
+        total_len := p1.len + p2.len + p3.len
+        if self.allow_fast_flush && !self.fast_flushed && !self.is_sse && !self.ws_upgrade_requested &&
+            code == 200 && self.hdr_buf.len == 0 && self.keep_alive && !self.send_ka_header && !self.head_only && total_len <= 256 {
+            mut frame: [u8; 512] = [u8(0); 512]
+            unsafe {
+                p := addr_of(&mut frame[0])
+                mut off := copy_str_raw(p, 0, "HTTP/1.1 200 OK\r\n")
+                off = copy_slice_raw(p, off, self.date_hdr)
+                if ct.len > 0 {
+                    off = copy_str_raw(p, off, "Content-Type: ")
+                    off = copy_str_raw(p, off, ct)
+                    p.add(usize(off)).write(u8(13))
+                    p.add(usize(off + 1)).write(u8(10))
+                    off += 2
+                }
+                off = copy_str_raw(p, off, "Content-Length: ")
+                off = write_u64_raw(p, off, u64(total_len))
+                p.add(usize(off)).write(u8(13))
+                p.add(usize(off + 1)).write(u8(10))
+                p.add(usize(off + 2)).write(u8(13))
+                p.add(usize(off + 3)).write(u8(10))
+                off += 4
+                off = copy_str_raw(p, off, p1)
+                off = copy_slice_raw(p, off, p2)
+                off = copy_str_raw(p, off, p3)
+                bytes.extend_from_slice(self.conn_out, &frame[0..off])
+                self.bytes_written = off
+            }
+            self.fast_flushed = true
+            return
+        }
+        if !self.has_custom_ct && ct.len > 0 { self.content_type(ct) }
+        self.body_buf.clear()
+        append_str(self.body_buf, p1)
+        append_bytes(self.body_buf, p2)
+        append_str(self.body_buf, p3)
+    }
+
+    @inline(always)
+    pub fn text(&mut self, code: i32, body: &str) {
+        self.emit_direct(code, "text/plain; charset=utf-8", body.as_bytes())
+    }
+
+    @inline(always)
+    pub fn html(&mut self, code: i32, body: &str) {
+        self.emit_direct(code, "text/html; charset=utf-8", body.as_bytes())
+    }
+
+    @inline(always)
+    pub fn json_raw(&mut self, code: i32, body: &str) {
+        self.emit_direct(code, "application/json", body.as_bytes())
+    }
+
+    pub fn json<T: json.Encode + Storable>(&mut self, code: i32, value: &T) {
+        match json.to_bytes(value) {
+            .Ok(encoded) => self.emit_direct(code, "application/json", &encoded),
+            .Err(_) => self.text(500, "json encode error"),
+        }
+    }
+
+    @inline(always)
+    pub fn bytes(&mut self, code: i32, content_type: &str, data: &[]u8) {
+        self.emit_direct(code, content_type, data)
+    }
+
+    @inline(always)
+    pub fn empty(&mut self, code: i32) {
+        self.emit_direct(code, "", &[])
+    }
+
+    pub fn redirect(&mut self, code: i32, location: &str) {
+        self.header("Location", location)
+        self.emit_direct(code, "", &[])
+    }
+
+    // --- Zero-alloc incremental body writers (write directly into worker body_buf) ---
+
+    @inline(always)
+    pub fn write_str(&mut self, s: &str) {
+        append_str(self.body_buf, s)
+    }
+
+    @inline(always)
+    pub fn write_bytes(&mut self, data: &[]u8) {
+        append_bytes(self.body_buf, data)
+    }
+
+    @inline(always)
+    pub fn write_u8(&mut self, b: u8) {
+        self.body_buf.push(b)
+    }
+
+    @inline(always)
+    pub fn write_i64(&mut self, v: i64) {
+        append_i64(self.body_buf, v)
+    }
+
+    @inline(always)
+    pub fn write_u64(&mut self, v: u64) {
+        append_u64(self.body_buf, v)
+    }
+
+    pub fn write_json_escaped(&mut self, data: &[]u8) {
+        mut needs_escape := false
+        for i in 0..data.len {
+            b := data[i]
+            if b == b'"' || b == b'\\' || b < u8(32) {
+                needs_escape = true
+                break
+            }
+        }
+        if !needs_escape {
+            append_bytes(self.body_buf, data)
+            return
+        }
+        for i in 0..data.len {
+            b := data[i]
+            if b == b'"' { append_str(self.body_buf, "\\\"") }
+            else if b == b'\\' { append_str(self.body_buf, "\\\\") }
+            else if b == u8(10) { append_str(self.body_buf, "\\n") }
+            else if b == u8(13) { append_str(self.body_buf, "\\r") }
+            else if b == u8(9) { append_str(self.body_buf, "\\t") }
+            else if b < u8(32) { append_str(self.body_buf, " ") }
+            else { self.body_buf.push(b) }
+        }
+    }
+
+    // --- Server-Sent Events (SSE) helpers ---
+
+    pub fn sse_init(&mut self) {
+        self.status_code = 200
+        self.is_sse = true
+        self.suppress_compress = true
+        self.allow_fast_flush = false
+        self.content_type("text/event-stream; charset=utf-8")
+        self.header("Cache-Control", "no-cache")
+    }
+
+    pub fn sse_event(&mut self, event: &str, data: &str, id: &str) {
+        if !self.is_sse { self.sse_init() }
+        if id.len > 0 {
+            append_str(self.body_buf, "id: ")
+            append_str(self.body_buf, id)
+            self.body_buf.push(u8(10))
+        }
+        if event.len > 0 {
+            append_str(self.body_buf, "event: ")
+            append_str(self.body_buf, event)
+            self.body_buf.push(u8(10))
+        }
+        // Split multiline data on \n per SSE spec
+        mut start := 0
+        for i in 0..data.len {
+            if data[i] == u8(10) {
+                append_str(self.body_buf, "data: ")
+                append_str(self.body_buf, &data[start..i])
+                self.body_buf.push(u8(10))
+                start = i + 1
+            }
+        }
+        append_str(self.body_buf, "data: ")
+        append_str(self.body_buf, &data[start..data.len])
+        self.body_buf.push(u8(10))
+        self.body_buf.push(u8(10))
+    }
+
+    pub fn sse_comment(&mut self, text: &str) {
+        if !self.is_sse { self.sse_init() }
+        append_str(self.body_buf, ": ")
+        append_str(self.body_buf, text)
+        self.body_buf.push(u8(10))
+        self.body_buf.push(u8(10))
+    }
+
+    // --- Finalize buffered response into conn_out ---
+
+    pub fn finalize(&mut self) {
+        if self.fast_flushed || self.ws_upgrade_requested { return }
+        before := self.conn_out.len
+        code := self.status_code
+        append_status_line(self.conn_out, code)
+        if self.date_hdr.len > 0 {
+            append_bytes(self.conn_out, self.date_hdr)
+        }
+        if self.hdr_buf.len > 0 {
+            append_bytes(self.conn_out, &self.hdr_buf[0..self.hdr_buf.len])
+        }
+        if code != 204 && code != 304 && code >= 200 {
+            append_str(self.conn_out, "Content-Length: ")
+            append_u64(self.conn_out, u64(self.body_buf.len))
+            self.conn_out.push(u8(13))
+            self.conn_out.push(u8(10))
+        }
+        if !self.keep_alive {
+            append_str(self.conn_out, "Connection: close\r\n")
+        } else if self.send_ka_header {
+            append_str(self.conn_out, "Connection: keep-alive\r\n")
+        }
+        self.conn_out.push(u8(13))
+        self.conn_out.push(u8(10))
+        if !self.head_only && code != 204 && code != 304 && code >= 200 && self.body_buf.len > 0 {
+            append_bytes(self.conn_out, &self.body_buf[0..self.body_buf.len])
+        }
+        self.bytes_written = self.conn_out.len - before
+        self.fast_flushed = true
+    }
+
+    // Write a standalone HTTP error directly into an output buffer (e.g. parser 400/413/431).
+    pub fn write_error_raw(conn_out: &mut []u8, code: i32, msg: &str, date_hdr: &[]u8, close_conn: bool) {
+        append_status_line(conn_out, code)
+        if date_hdr.len > 0 { append_bytes(conn_out, date_hdr) }
+        append_str(conn_out, "Content-Type: text/plain; charset=utf-8\r\nContent-Length: ")
+        append_u64(conn_out, u64(msg.len))
+        append_str(conn_out, "\r\n")
+        if close_conn {
+            append_str(conn_out, "Connection: close\r\n")
+        }
+        append_str(conn_out, "\r\n")
+        append_str(conn_out, msg)
+    }
+}

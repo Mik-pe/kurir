@@ -1,0 +1,754 @@
+// kurir.reactor — High-performance OS event reactor:
+//   - macOS: kqueue/kevent with batched changelist submission + EVFILT_USER wake
+//   - Linux: epoll_create1/epoll_ctl/epoll_wait + eventfd wake
+// Includes SO_REUSEPORT shared-nothing listeners, TCP_NODELAY, SO_NOSIGPIPE/MSG_NOSIGNAL,
+// non-blocking accept batching, read/write/writev helpers.
+capability network, unsafe
+
+import std.ffi as ffi
+
+// ---------------------------------------------------------------------------
+// Platform-independent event representation
+// ---------------------------------------------------------------------------
+
+pub const EV_READ: u8 = u8(1)
+pub const EV_WRITE: u8 = u8(2)
+pub const EV_EOF: u8 = u8(4)
+pub const EV_ERR: u8 = u8(8)
+pub const EV_WAKE: u8 = u8(16)
+
+pub const MAX_EVENTS: i32 = 256
+
+pub struct ReactorEvent {
+    token: u64,
+    flags: u8,
+}
+
+impl ReactorEvent {
+    @inline(always)
+    pub fn empty() -> Self { Self { token: u64(0), flags: u8(0) } }
+}
+
+pub struct AcceptResult {
+    fd: i32, // >= 0 on success, -1 on EAGAIN, -2 on error
+    peer_ip: u32, // host-order IPv4
+    peer_port: u16, // host-order port
+}
+
+pub const IO_AGAIN: i64 = -1
+pub const IO_ERR: i64 = -2
+
+// ---------------------------------------------------------------------------
+// Shared POSIX C structs & syscalls
+// ---------------------------------------------------------------------------
+
+@repr(C)
+struct Iovec {
+    base: *const u8,
+    len: usize,
+}
+
+@link("c")
+extern "C" {
+    @link_name("socket")@thread_safe
+    fn c_socket(domain: i32, kind: i32, protocol: i32) -> i32
+    @link_name("bind")@thread_safe
+    fn c_bind(fd: i32, addr: *const u8, addrlen: u32) -> i32
+    @link_name("listen")@thread_safe
+    fn c_listen(fd: i32, backlog: i32) -> i32
+    @link_name("accept")@thread_safe
+    fn c_accept(fd: i32, addr: *mut u8, addrlen: *mut u32) -> i32
+    @link_name("getsockname")@thread_safe
+    fn c_getsockname(fd: i32, addr: *mut u8, addrlen: *mut u32) -> i32
+    @link_name("setsockopt")@thread_safe
+    fn c_setsockopt(fd: i32, level: i32, optname: i32, optval: *const u8, optlen: u32) -> i32
+    @link_name("fcntl")@thread_safe
+    fn c_fcntl(fd: i32, cmd: i32, ...) -> i32
+    @link_name("read")@thread_safe
+    fn c_read(fd: i32, buf: *mut u8, count: usize) -> isize
+    @link_name("write")@thread_safe
+    fn c_write(fd: i32, buf: *const u8, count: usize) -> isize
+    @link_name("writev")@thread_safe
+    fn c_writev(fd: i32, iov: *const Iovec, iovcnt: i32) -> isize
+    @link_name("send")@thread_safe
+    fn c_send(fd: i32, buf: *const u8, len: usize, flags: i32) -> isize
+    @link_name("shutdown")@thread_safe
+    fn c_shutdown(fd: i32, how: i32) -> i32
+    @link_name("close")@thread_safe
+    fn c_close(fd: i32) -> i32
+}
+
+// ---------------------------------------------------------------------------
+// macOS (kqueue) bindings & constants
+// ---------------------------------------------------------------------------
+
+@cfg(os = "macos")
+const OS_SOL_SOCKET: i32 = 65535
+@cfg(os = "macos")
+const OS_SO_REUSEADDR: i32 = 4
+@cfg(os = "macos")
+const OS_SO_REUSEPORT: i32 = 512
+@cfg(os = "macos")
+const OS_SO_NOSIGPIPE: i32 = 4130
+@cfg(os = "macos")
+const OS_O_NONBLOCK: i32 = 4
+@cfg(os = "macos")
+const OS_EAGAIN: i32 = 35
+@cfg(os = "macos")
+const OS_EINTR: i32 = 4
+
+@cfg(os = "macos")
+const EVFILT_READ: i16 = i16(-1)
+@cfg(os = "macos")
+const EVFILT_WRITE: i16 = i16(-2)
+@cfg(os = "macos")
+const EVFILT_USER: i16 = i16(-10)
+@cfg(os = "macos")
+const KEV_ADD: u16 = u16(0x0001)
+@cfg(os = "macos")
+const KEV_DELETE: u16 = u16(0x0002)
+@cfg(os = "macos")
+const KEV_ENABLE: u16 = u16(0x0004)
+@cfg(os = "macos")
+const KEV_CLEAR: u16 = u16(0x0020)
+@cfg(os = "macos")
+const KEV_EOF: u16 = u16(0x8000)
+@cfg(os = "macos")
+const KEV_ERROR: u16 = u16(0x4000)
+@cfg(os = "macos")
+const NOTE_TRIGGER: u32 = u32(0x01000000)
+
+@cfg(os = "macos")
+@repr(C)
+struct Kevent {
+    ident: usize,
+    filter: i16,
+    flags: u16,
+    fflags: u32,
+    data: isize,
+    udata: usize,
+}
+
+@cfg(os = "macos")
+@repr(C)
+struct Timespec {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
+
+@cfg(os = "macos")
+@link("c")
+extern "C" {
+    @link_name("__error")@thread_safe
+    fn c_errno_ptr() -> *mut i32
+    @link_name("kqueue")@thread_safe
+    fn c_kqueue() -> i32
+    @link_name("kevent")@thread_safe
+    fn c_kevent(
+        kq: i32,
+        changelist: *const Kevent,
+        nchanges: i32,
+        eventlist: *mut Kevent,
+        nevents: i32,
+        timeout: *const Timespec,
+    ) -> i32
+}
+
+// ---------------------------------------------------------------------------
+// Linux (epoll) bindings & constants
+// ---------------------------------------------------------------------------
+
+@cfg(os = "linux")
+const OS_SOL_SOCKET: i32 = 1
+@cfg(os = "linux")
+const OS_SO_REUSEADDR: i32 = 2
+@cfg(os = "linux")
+const OS_SO_REUSEPORT: i32 = 15
+@cfg(os = "linux")
+const OS_O_NONBLOCK: i32 = 2048
+@cfg(os = "linux")
+const OS_EAGAIN: i32 = 11
+@cfg(os = "linux")
+const OS_EINTR: i32 = 4
+@cfg(os = "linux")
+const OS_MSG_NOSIGNAL: i32 = 16384
+
+@cfg(os = "linux")
+const EPOLL_CTL_ADD: i32 = 1
+@cfg(os = "linux")
+const EPOLL_CTL_DEL: i32 = 2
+@cfg(os = "linux")
+const EPOLL_CTL_MOD: i32 = 3
+@cfg(os = "linux")
+const EPOLLIN: u32 = u32(0x001)
+@cfg(os = "linux")
+const EPOLLOUT: u32 = u32(0x004)
+@cfg(os = "linux")
+const EPOLLERR: u32 = u32(0x008)
+@cfg(os = "linux")
+const EPOLLHUP: u32 = u32(0x010)
+@cfg(os = "linux")
+const EPOLLRDHUP: u32 = u32(0x2000)
+@cfg(os = "linux")
+const EPOLL_CLOEXEC: i32 = 524288
+@cfg(os = "linux")
+const EFD_NONBLOCK: i32 = 2048
+@cfg(os = "linux")
+const EFD_CLOEXEC: i32 = 524288
+
+@cfg(all(os = "linux", arch = "x86_64"))
+@repr(C, packed)
+struct EpollEvent {
+    events: u32,
+    data: u64,
+}
+
+@cfg(all(os = "linux", arch = "arm64"))
+@repr(C)
+struct EpollEvent {
+    events: u32,
+    pad: u32,
+    data: u64,
+}
+
+@cfg(os = "linux")
+@link("c")
+extern "C" {
+    @link_name("__errno_location")@thread_safe
+    fn c_errno_ptr() -> *mut i32
+    @link_name("epoll_create1")@thread_safe
+    fn c_epoll_create1(flags: i32) -> i32
+    @link_name("epoll_ctl")@thread_safe
+    fn c_epoll_ctl(epfd: i32, op: i32, fd: i32, ev: *const EpollEvent) -> i32
+    @link_name("epoll_wait")@thread_safe
+    fn c_epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeout: i32) -> i32
+    @link_name("eventfd")@thread_safe
+    fn c_eventfd(initval: u32, flags: i32) -> i32
+}
+
+// ---------------------------------------------------------------------------
+// Low-level socket & non-blocking I/O helpers
+// ---------------------------------------------------------------------------
+
+@inline(always)
+fn last_errno() -> i32 {
+    unsafe {
+        p := c_errno_ptr()
+        if p.is_null() { return 0 }
+        p.read()
+    }
+}
+
+fn set_sockopt_int(fd: i32, level: i32, opt: i32, val: i32) -> bool {
+    v := val
+    unsafe {
+        c_setsockopt(fd, level, opt, addr_of(&v).cast<u8>(), u32(4)) == 0
+    }
+}
+
+pub fn set_nonblocking(fd: i32) -> bool {
+    unsafe {
+        flags := c_fcntl(fd, 3) // F_GETFL
+        if flags < 0 { return false }
+        c_fcntl(fd, 4, flags.bit_or(OS_O_NONBLOCK)) == 0 // F_SETFL
+    }
+}
+
+@cfg(os = "macos")
+fn set_nosigpipe(fd: i32) {
+    _ := set_sockopt_int(fd, OS_SOL_SOCKET, OS_SO_NOSIGPIPE, 1)
+}
+
+@cfg(os = "linux")
+fn set_nosigpipe(_fd: i32) {}
+
+@cfg(os = "macos")
+fn fill_sockaddr_family(buf: &mut [u8; 16]) {
+    buf[0] = u8(16) // sin_len
+    buf[1] = u8(2) // AF_INET
+}
+
+@cfg(os = "linux")
+fn fill_sockaddr_family(buf: &mut [u8; 16]) {
+    buf[0] = u8(2) // AF_INET (LE u16)
+    buf[1] = u8(0)
+}
+
+@cfg(os = "macos")
+@inline(always)
+unsafe fn raw_write_socket(fd: i32, src: *const u8, len: usize) -> isize {
+    c_write(fd, src, len)
+}
+
+@cfg(os = "linux")
+@inline(always)
+unsafe fn raw_write_socket(fd: i32, src: *const u8, len: usize) -> isize {
+    c_send(fd, src, len, OS_MSG_NOSIGNAL)
+}
+
+pub fn configure_client_socket(fd: i32) {
+    _ := set_nonblocking(fd)
+    _ := set_sockopt_int(fd, 6, 1, 1) // IPPROTO_TCP, TCP_NODELAY = 1
+    set_nosigpipe(fd)
+}
+
+// Parse dotted IPv4 string ("0.0.0.0", "127.0.0.1", "localhost") -> host-order u32
+pub fn parse_ipv4(host: &str) -> Result<u32, string> {
+    if host.len == 0 || host == "0.0.0.0" { return .Ok(u32(0)) }
+    if host == "localhost" { return .Ok(u32(0x7F000001)) }
+    mut octets: [u32; 4] = [u32(0); 4]
+    mut part := 0
+    mut val := 0
+    mut digits := 0
+    for i in 0..host.len {
+        b := host[i]
+        if b == b'.' {
+            if digits == 0 || val > 255 || part >= 3 { return .Err("invalid IPv4 address") }
+            octets[part] = u32(val)
+            part += 1
+            val = 0
+            digits = 0
+        } else if b >= b'0' && b <= b'9' {
+            val = val * 10 + i32(b - b'0')
+            digits += 1
+            if digits > 3 || val > 255 { return .Err("invalid IPv4 address") }
+        } else {
+            return .Err("invalid IPv4 address")
+        }
+    }
+    if part != 3 || digits == 0 || val > 255 { return .Err("invalid IPv4 address") }
+    octets[3] = u32(val)
+    .Ok(octets[0].shl(24).bit_or(octets[1].shl(16)).bit_or(octets[2].shl(8)).bit_or(octets[3]))
+}
+
+fn fill_sockaddr_in(buf: &mut [u8; 16], ip_host: u32, port_host: u16) {
+    for i in 0..16 { buf[i] = u8(0) }
+    fill_sockaddr_family(buf)
+    buf[2] = u8(port_host.shr(8).bit_and(u16(0xFF)))
+    buf[3] = u8(port_host.bit_and(u16(0xFF)))
+    buf[4] = u8(ip_host.shr(24).bit_and(u32(0xFF)))
+    buf[5] = u8(ip_host.shr(16).bit_and(u32(0xFF)))
+    buf[6] = u8(ip_host.shr(8).bit_and(u32(0xFF)))
+    buf[7] = u8(ip_host.bit_and(u32(0xFF)))
+}
+
+// Create a non-blocking SO_REUSEADDR + SO_REUSEPORT listening TCP socket.
+// Returns (fd, actual_bound_port).
+pub fn create_listener(host: &str, port: u16, backlog: i32, reuse_port: bool) -> Result<(i32, u16), string> {
+    ip := parse_ipv4(host)?
+    fd := unsafe { c_socket(2, 1, 0) } // AF_INET=2, SOCK_STREAM=1
+    if fd < 0 { return .Err(f"socket() failed: errno {last_errno()}") }
+
+    _ := set_sockopt_int(fd, OS_SOL_SOCKET, OS_SO_REUSEADDR, 1)
+    if reuse_port {
+        _ := set_sockopt_int(fd, OS_SOL_SOCKET, OS_SO_REUSEPORT, 1)
+    }
+    _ := set_sockopt_int(fd, 6, 1, 1) // TCP_NODELAY
+    set_nosigpipe(fd)
+    if !set_nonblocking(fd) {
+        unsafe { _ := c_close(fd) }
+        return .Err("failed to set listener non-blocking")
+    }
+
+    mut addr_buf: [u8; 16] = [u8(0); 16]
+    fill_sockaddr_in(&mut addr_buf, ip, port)
+    bind_rc := unsafe { c_bind(fd, addr_of(&addr_buf[0]), u32(16)) }
+    if bind_rc != 0 {
+        err := last_errno()
+        unsafe { _ := c_close(fd) }
+        return .Err(f"bind({host}:{port}) failed: errno {err}")
+    }
+
+    bl := if backlog > 0 { backlog } else { 4096 }
+    listen_rc := unsafe { c_listen(fd, bl) }
+    if listen_rc != 0 {
+        err := last_errno()
+        unsafe { _ := c_close(fd) }
+        return .Err(f"listen() failed: errno {err}")
+    }
+
+    mut bound_buf: [u8; 16] = [u8(0); 16]
+    mut bound_len: u32 = u32(16)
+    mut actual_port := port
+    if unsafe { c_getsockname(fd, addr_of(&mut bound_buf[0]), addr_of(&mut bound_len)) } == 0 {
+        actual_port = u16(bound_buf[2]).shl(8).bit_or(u16(bound_buf[3]))
+    }
+    .Ok((fd, actual_port))
+}
+
+@inline(always)
+pub fn accept_nonblock(listen_fd: i32) -> AcceptResult {
+    mut addr_buf: [u8; 16] = [u8(0); 16]
+    mut alen: u32 = u32(16)
+    while true {
+        fd := unsafe { c_accept(listen_fd, addr_of(&mut addr_buf[0]), addr_of(&mut alen)) }
+        if fd >= 0 {
+            configure_client_socket(fd)
+            ip := u32(addr_buf[4]).shl(24)
+                .bit_or(u32(addr_buf[5]).shl(16))
+                .bit_or(u32(addr_buf[6]).shl(8))
+                .bit_or(u32(addr_buf[7]))
+            port := u16(addr_buf[2]).shl(8).bit_or(u16(addr_buf[3]))
+            return AcceptResult { fd: fd, peer_ip: ip, peer_port: port }
+        }
+        e := last_errno()
+        if e == OS_EINTR { continue }
+        if e == OS_EAGAIN { return AcceptResult { fd: -1, peer_ip: u32(0), peer_port: u16(0) } }
+        return AcceptResult { fd: -2, peer_ip: u32(0), peer_port: u16(0) }
+    }
+    AcceptResult { fd: -1, peer_ip: u32(0), peer_port: u16(0) }
+}
+
+@inline(always)
+pub unsafe fn read_nonblock(fd: i32, dst: *mut u8, cap: usize) -> i64 {
+    while true {
+        n := c_read(fd, dst, cap)
+        if n >= isize(0) { return i64(n) }
+        e := last_errno()
+        if e == OS_EINTR { continue }
+        if e == OS_EAGAIN { return IO_AGAIN }
+        return IO_ERR
+    }
+    IO_ERR
+}
+
+@inline(always)
+pub unsafe fn write_nonblock(fd: i32, src: *const u8, len: usize) -> i64 {
+    if len == usize(0) { return 0 }
+    while true {
+        n := raw_write_socket(fd, src, len)
+        if n >= isize(0) { return i64(n) }
+        e := last_errno()
+        if e == OS_EINTR { continue }
+        if e == OS_EAGAIN { return IO_AGAIN }
+        return IO_ERR
+    }
+    IO_ERR
+}
+
+@inline(always)
+pub unsafe fn writev2_nonblock(fd: i32, p1: *const u8, l1: usize, p2: *const u8, l2: usize) -> i64 {
+    mut iovs: [Iovec; 2] = [
+        Iovec { base: p1, len: l1 },
+        Iovec { base: p2, len: l2 },
+    ]
+    while true {
+        n := c_writev(fd, addr_of(&iovs[0]), 2)
+        if n >= isize(0) { return i64(n) }
+        e := last_errno()
+        if e == OS_EINTR { continue }
+        if e == OS_EAGAIN { return IO_AGAIN }
+        return IO_ERR
+    }
+    IO_ERR
+}
+
+pub fn close_fd(fd: i32) {
+    if fd >= 0 {
+        unsafe { _ := c_close(fd) }
+    }
+}
+
+pub fn shutdown_write_fd(fd: i32) {
+    if fd >= 0 {
+        unsafe { _ := c_shutdown(fd, 1) } // SHUT_WR = 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cross-platform Reactor (macOS kqueue / Linux epoll)
+// ---------------------------------------------------------------------------
+
+pub const WAKE_TOKEN: u64 = u64(0xFFFF_FFFF_FFFF_FFFE)
+pub const LISTEN_TOKEN: u64 = u64(0xFFFF_FFFF_FFFF_FFFD)
+
+@cfg(os = "macos")
+@resource(dispose)
+pub opaque struct Reactor {
+    kq: i32,
+    changes: []Kevent,
+    raw_events: [Kevent; 256],
+}
+
+@cfg(os = "macos")
+impl Reactor {
+    pub fn new() -> Result<Self, string> {
+        kq := unsafe { c_kqueue() }
+        if kq < 0 { return .Err(f"kqueue() failed: errno {last_errno()}") }
+        mut changes: []Kevent = []
+        changes.reserve(256)
+        // Register EVFILT_USER for lock-free cross-thread shutdown wakeup
+        changes.push(Kevent {
+            ident: usize(1),
+            filter: EVFILT_USER,
+            flags: KEV_ADD.bit_or(KEV_CLEAR),
+            fflags: u32(0),
+            data: isize(0),
+            udata: usize(WAKE_TOKEN),
+        })
+        zero_ev := Kevent {
+            ident: usize(0),
+            filter: i16(0),
+            flags: u16(0),
+            fflags: u32(0),
+            data: isize(0),
+            udata: usize(0),
+        }
+        mut r := Self {
+            kq: kq,
+            changes: changes,
+            raw_events: [zero_ev; 256],
+        }
+        r.flush_changes()
+        .Ok(r)
+    }
+
+    pub fn raw_fd(&self) -> i32 { self.kq }
+
+    // Safe to call from any thread to wake a worker's kqueue loop immediately!
+    pub fn wake_raw(kq_fd: i32) {
+        if kq_fd < 0 { return }
+        ev := Kevent {
+            ident: usize(1),
+            filter: EVFILT_USER,
+            flags: u16(0),
+            fflags: NOTE_TRIGGER,
+            data: isize(0),
+            udata: usize(WAKE_TOKEN),
+        }
+        unsafe {
+            _ := c_kevent(kq_fd, addr_of(&ev), 1, ffi.null_mut<Kevent>(), 0, ffi.null<Timespec>())
+        }
+    }
+
+    @inline(always)
+    fn push_change(&mut self, ev: Kevent) {
+        self.changes.push(ev)
+        if self.changes.len >= 192 {
+            self.flush_changes()
+        }
+    }
+
+    pub fn flush_changes(&mut self) {
+        if self.changes.len == 0 { return }
+        unsafe {
+            _ := c_kevent(
+                self.kq,
+                addr_of(&self.changes[0]),
+                self.changes.len,
+                ffi.null_mut<Kevent>(),
+                0,
+                ffi.null<Timespec>(),
+            )
+        }
+        self.changes.clear()
+    }
+
+    @inline(always)
+    pub fn add_read(&mut self, fd: i32, token: u64) {
+        self.push_change(Kevent {
+            ident: usize(fd),
+            filter: EVFILT_READ,
+            flags: KEV_ADD.bit_or(KEV_ENABLE),
+            fflags: u32(0),
+            data: isize(0),
+            udata: usize(token),
+        })
+    }
+
+    @inline(always)
+    pub fn arm_write(&mut self, fd: i32, token: u64) {
+        self.push_change(Kevent {
+            ident: usize(fd),
+            filter: EVFILT_WRITE,
+            flags: KEV_ADD.bit_or(KEV_ENABLE),
+            fflags: u32(0),
+            data: isize(0),
+            udata: usize(token),
+        })
+    }
+
+    @inline(always)
+    pub fn disarm_write(&mut self, fd: i32, _token: u64) {
+        self.push_change(Kevent {
+            ident: usize(fd),
+            filter: EVFILT_WRITE,
+            flags: KEV_DELETE,
+            fflags: u32(0),
+            data: isize(0),
+            udata: usize(0),
+        })
+    }
+
+    @inline(always)
+    pub fn remove_read(&mut self, fd: i32) {
+        self.push_change(Kevent {
+            ident: usize(fd),
+            filter: EVFILT_READ,
+            flags: KEV_DELETE,
+            fflags: u32(0),
+            data: isize(0),
+            udata: usize(0),
+        })
+    }
+
+    // Batches all queued changelist mutations + waits for events in ONE kevent() syscall!
+    pub fn poll(&mut self, timeout_ms: i32, out: &mut [ReactorEvent; 256]) -> i32 {
+        ts := Timespec {
+            tv_sec: i64(timeout_ms / 1000),
+            tv_nsec: i64(timeout_ms % 1000) * 1000000,
+        }
+        nchanges := self.changes.len
+        n := unsafe {
+            ch_ptr := if nchanges > 0 { addr_of(&self.changes[0]) } else { ffi.null<Kevent>() }
+            ts_ptr := if timeout_ms >= 0 { addr_of(&ts) } else { ffi.null<Timespec>() }
+            c_kevent(
+                self.kq,
+                ch_ptr,
+                nchanges,
+                addr_of(&mut self.raw_events[0]),
+                MAX_EVENTS,
+                ts_ptr,
+            )
+        }
+        self.changes.clear()
+        if n <= 0 { return 0 }
+
+        mut count := 0
+        for i in 0..n {
+            ev := self.raw_events[i]
+            // Ignore changelist EV_ERROR confirmation for deleted/already-closed fds
+            if ev.flags.bit_and(KEV_ERROR) != u16(0) && ev.udata == usize(0) {
+                continue
+            }
+            mut f := u8(0)
+            if ev.filter == EVFILT_USER {
+                f = EV_WAKE
+            } else {
+                if ev.filter == EVFILT_READ { f = f.bit_or(EV_READ) }
+                if ev.filter == EVFILT_WRITE { f = f.bit_or(EV_WRITE) }
+                if ev.flags.bit_and(KEV_EOF) != u16(0) { f = f.bit_or(EV_EOF) }
+                if ev.flags.bit_and(KEV_ERROR) != u16(0) { f = f.bit_or(EV_ERR) }
+            }
+            out[count] = ReactorEvent { token: u64(ev.udata), flags: f }
+            count += 1
+        }
+        count
+    }
+
+    fn dispose(&mut self) {
+        if self.kq >= 0 {
+            close_fd(self.kq)
+            self.kq = -1
+        }
+    }
+}
+
+@cfg(os = "linux")
+@resource(dispose)
+pub opaque struct Reactor {
+    epfd: i32,
+    wake_fd: i32,
+    raw_events: [EpollEvent; 256],
+}
+
+@cfg(os = "linux")
+impl Reactor {
+    pub fn new() -> Result<Self, string> {
+        epfd := unsafe { c_epoll_create1(EPOLL_CLOEXEC) }
+        if epfd < 0 { return .Err(f"epoll_create1() failed: errno {last_errno()}") }
+        wfd := unsafe { c_eventfd(u32(0), EFD_NONBLOCK.bit_or(EFD_CLOEXEC)) }
+        if wfd < 0 {
+            close_fd(epfd)
+            return .Err(f"eventfd() failed: errno {last_errno()}")
+        }
+        wev := make_epoll_event(EPOLLIN, WAKE_TOKEN)
+        unsafe { _ := c_epoll_ctl(epfd, EPOLL_CTL_ADD, wfd, addr_of(&wev)) }
+        zero_ev := make_epoll_event(u32(0), u64(0))
+        .Ok(Self {
+            epfd: epfd,
+            wake_fd: wfd,
+            raw_events: [zero_ev; 256],
+        })
+    }
+
+    pub fn raw_fd(&self) -> i32 { self.wake_fd }
+
+    pub fn wake_raw(wake_fd: i32) {
+        if wake_fd < 0 { return }
+        one := u64(1)
+        unsafe { _ := c_write(wake_fd, addr_of(&one).cast<u8>(), usize(8)) }
+    }
+
+    pub fn flush_changes(&mut self) {}
+
+    @inline(always)
+    pub fn add_read(&mut self, fd: i32, token: u64) {
+        ev := make_epoll_event(EPOLLIN.bit_or(EPOLLRDHUP), token)
+        unsafe { _ := c_epoll_ctl(self.epfd, EPOLL_CTL_ADD, fd, addr_of(&ev)) }
+    }
+
+    @inline(always)
+    pub fn arm_write(&mut self, fd: i32, token: u64) {
+        ev := make_epoll_event(EPOLLIN.bit_or(EPOLLOUT).bit_or(EPOLLRDHUP), token)
+        unsafe { _ := c_epoll_ctl(self.epfd, EPOLL_CTL_MOD, fd, addr_of(&ev)) }
+    }
+
+    @inline(always)
+    pub fn disarm_write(&mut self, fd: i32, token: u64) {
+        ev := make_epoll_event(EPOLLIN.bit_or(EPOLLRDHUP), token)
+        unsafe { _ := c_epoll_ctl(self.epfd, EPOLL_CTL_MOD, fd, addr_of(&ev)) }
+    }
+
+    @inline(always)
+    pub fn remove_read(&mut self, fd: i32) {
+        ev := make_epoll_event(u32(0), u64(0))
+        unsafe { _ := c_epoll_ctl(self.epfd, EPOLL_CTL_DEL, fd, addr_of(&ev)) }
+    }
+
+    pub fn poll(&mut self, timeout_ms: i32, out: &mut [ReactorEvent; 256]) -> i32 {
+        n := unsafe {
+            c_epoll_wait(self.epfd, addr_of(&mut self.raw_events[0]), MAX_EVENTS, timeout_ms)
+        }
+        if n <= 0 { return 0 }
+        for i in 0..n {
+            ev := self.raw_events[i]
+            mut f := u8(0)
+            if ev.data == WAKE_TOKEN {
+                f = EV_WAKE
+                mut drain := u64(0)
+                unsafe { _ := c_read(self.wake_fd, addr_of(&mut drain).cast<u8>(), usize(8)) }
+            } else {
+                if ev.events.bit_and(EPOLLIN) != u32(0) { f = f.bit_or(EV_READ) }
+                if ev.events.bit_and(EPOLLOUT) != u32(0) { f = f.bit_or(EV_WRITE) }
+                if ev.events.bit_and(EPOLLHUP.bit_or(EPOLLRDHUP)) != u32(0) { f = f.bit_or(EV_EOF) }
+                if ev.events.bit_and(EPOLLERR) != u32(0) { f = f.bit_or(EV_ERR) }
+            }
+            out[i] = ReactorEvent { token: ev.data, flags: f }
+        }
+        n
+    }
+
+    fn dispose(&mut self) {
+        if self.wake_fd >= 0 {
+            close_fd(self.wake_fd)
+            self.wake_fd = -1
+        }
+        if self.epfd >= 0 {
+            close_fd(self.epfd)
+            self.epfd = -1
+        }
+    }
+}
+
+@cfg(all(os = "linux", arch = "x86_64"))
+@inline(always)
+fn make_epoll_event(events: u32, data: u64) -> EpollEvent {
+    EpollEvent { events: events, data: data }
+}
+
+@cfg(all(os = "linux", arch = "arm64"))
+@inline(always)
+fn make_epoll_event(events: u32, data: u64) -> EpollEvent {
+    EpollEvent { events: events, pad: u32(0), data: data }
+}

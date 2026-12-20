@@ -1,0 +1,11 @@
+build/
+target/
+*.o
+*.a
+*.dylib
+*.so
+benchmarks/bin/
+benchmarks/certs/
+benchmarks/results/
+benchmarks/servers/rust_hyper/target/
+.DS_Store

@@ -1,0 +1,385 @@
+// kurir.request — Zero-copy stack-scoped HTTP Request view over the worker read slab.
+
+import std.bytes as bytes
+import std.json as json
+import sys
+import .http.{
+    HttpVersion, Method, MultipartPart, Params, Span,
+    eq_bytes_ci, eq_bytes_str, find_cookie_in_header, find_query_param,
+    parse_basic_auth, parse_bearer_span, parse_i64_ascii, parse_multipart,
+    parse_u64_ascii, percent_decode,
+}
+import .parser.{ ParsedHead }
+
+// Fixed-capacity worker-reused key/value locals (avoids Map allocation per request).
+pub struct Locals {
+    keys: []string,
+    vals: []string,
+}
+
+impl Locals {
+    pub fn new() -> Self {
+        Self { keys: [], vals: [] }
+    }
+
+    pub fn clear(&mut self) {
+        self.keys.clear()
+        self.vals.clear()
+    }
+
+    pub fn set(&mut self, key: &str, value: &str) {
+        for i in 0..self.keys.len {
+            if self.keys[i].as_str() == key {
+                self.vals[i] = value.clone()
+                return
+            }
+        }
+        self.keys.push(key.clone())
+        self.vals.push(value.clone())
+    }
+
+    pub fn get(&self, key: &str) -> Option<&str> from self {
+        for i in 0..self.keys.len {
+            if self.keys[i].as_str() == key {
+                return .Some(self.vals[i].as_str())
+            }
+        }
+        .None
+    }
+}
+
+pub struct Request {
+    raw: &[]u8,
+    body_buf: &[]u8,
+    param_names: &[]u8,
+    head: &ParsedHead,
+    params: &Params,
+    remote_ip: u32,
+    remote_port: u16,
+    is_tls: bool,
+    locals: &mut Locals,
+}
+
+impl Request {
+    // --- Method, Version, Target, Path & Query ---
+
+    @inline(always)
+    @no_alloc
+    pub fn method(&self) -> Method { self.head.method }
+
+    @inline(always)
+    pub fn method_str(&self) -> string { self.head.method.as_str() }
+
+    @inline(always)
+    @no_alloc
+    pub fn version(&self) -> HttpVersion { self.head.version }
+
+    @inline(always)
+    @no_alloc
+    pub fn is_tls(&self) -> bool { self.is_tls }
+
+    @inline(always)
+    @no_alloc
+    pub fn keep_alive(&self) -> bool { self.head.keep_alive() }
+
+    @inline(always)
+    @no_alloc
+    pub fn accepts_gzip(&self) -> bool { self.head.accepts_gzip() }
+
+    @inline(always)
+    @no_alloc
+    pub fn is_ws_upgrade(&self) -> bool { self.head.is_ws_upgrade() }
+
+    @inline(always)
+    @no_alloc
+    pub fn path_bytes(&self) -> &[]u8 from self {
+        self.head.path.slice(self.raw)
+    }
+
+    pub fn path(&self) -> string {
+        bytes.decode_range(self.raw, self.head.path.start_i32(), self.head.path.end_i32()).unwrap_or_default()
+    }
+
+    @inline(always)
+    @no_alloc
+    pub fn path_equals(&self, expected: &str) -> bool {
+        eq_bytes_str(self.raw, self.head.path.start_i32(), self.head.path.len_i32(), expected)
+    }
+
+    @inline(always)
+    @no_alloc
+    pub fn target_bytes(&self) -> &[]u8 from self {
+        self.head.target.slice(self.raw)
+    }
+
+    pub fn target(&self) -> string {
+        bytes.decode_range(self.raw, self.head.target.start_i32(), self.head.target.end_i32()).unwrap_or_default()
+    }
+
+    @inline(always)
+    @no_alloc
+    pub fn query_raw_bytes(&self) -> &[]u8 from self {
+        self.head.query.slice(self.raw)
+    }
+
+    pub fn query_raw(&self) -> string {
+        bytes.decode_range(self.raw, self.head.query.start_i32(), self.head.query.end_i32()).unwrap_or_default()
+    }
+
+    // --- Route Parameters (zero-alloc byte slices + ergonomic helpers) ---
+
+    @inline(always)
+    @no_alloc
+    pub fn param_count(&self) -> i32 { self.params.count }
+
+    @no_alloc
+    pub fn param_bytes(&self, name: &str) -> Option<&[]u8> from self {
+        for i in 0..self.params.count {
+            p := self.params.items[i]
+            if eq_bytes_str(self.param_names, i32(p.name_start), i32(p.name_len), name) {
+                s := i32(p.val_start)
+                return .Some(&self.raw[s..(s + i32(p.val_len))])
+            }
+        }
+        .None
+    }
+
+    pub fn param(&self, name: &str) -> Option<string> {
+        for i in 0..self.params.count {
+            p := self.params.items[i]
+            if eq_bytes_str(self.param_names, i32(p.name_start), i32(p.name_len), name) {
+                return .Some(percent_decode(self.raw, i32(p.val_start), i32(p.val_len), false))
+            }
+        }
+        .None
+    }
+
+    @no_alloc
+    pub fn param_i64(&self, name: &str) -> Option<i64> {
+        for i in 0..self.params.count {
+            p := self.params.items[i]
+            if eq_bytes_str(self.param_names, i32(p.name_start), i32(p.name_len), name) {
+                return parse_i64_ascii(self.raw, i32(p.val_start), i32(p.val_len))
+            }
+        }
+        .None
+    }
+
+    @no_alloc
+    pub fn param_u64(&self, name: &str) -> Option<u64> {
+        for i in 0..self.params.count {
+            p := self.params.items[i]
+            if eq_bytes_str(self.param_names, i32(p.name_start), i32(p.name_len), name) {
+                return parse_u64_ascii(self.raw, i32(p.val_start), i32(p.val_len))
+            }
+        }
+        .None
+    }
+
+    // --- Query Parameters ---
+
+    @no_alloc
+    pub fn query_bytes(&self, key: &str) -> Option<&[]u8> from self {
+        match find_query_param(self.raw, self.head.query, key) {
+            .Some(sp) => .Some(sp.slice(self.raw)),
+            .None => .None,
+        }
+    }
+
+    pub fn query(&self, key: &str) -> Option<string> {
+        match find_query_param(self.raw, self.head.query, key) {
+            .Some(sp) => .Some(percent_decode(self.raw, sp.start_i32(), sp.len_i32(), true)),
+            .None => .None,
+        }
+    }
+
+    @no_alloc
+    pub fn query_i64(&self, key: &str) -> Option<i64> {
+        match find_query_param(self.raw, self.head.query, key) {
+            .Some(sp) => parse_i64_ascii(self.raw, sp.start_i32(), sp.len_i32()),
+            .None => .None,
+        }
+    }
+
+    // --- Headers (case-insensitive, zero-alloc) ---
+
+    @inline(always)
+    @no_alloc
+    pub fn header_count(&self) -> i32 { self.head.header_count }
+
+    @no_alloc
+    pub fn header_at(&self, index: i32) -> Option<(&[]u8, &[]u8)> from self {
+        if index < 0 || index >= self.head.header_count { return .None }
+        h := self.head.headers[index]
+        .Some((h.name.slice(self.raw), h.value.slice(self.raw)))
+    }
+
+    @no_alloc
+    pub fn header_bytes(&self, name: &str) -> Option<&[]u8> from self {
+        for i in 0..self.head.header_count {
+            h := self.head.headers[i]
+            if eq_bytes_ci(self.raw, h.name.start_i32(), h.name.len_i32(), name) {
+                return .Some(h.value.slice(self.raw))
+            }
+        }
+        .None
+    }
+
+    pub fn header(&self, name: &str) -> Option<string> {
+        for i in 0..self.head.header_count {
+            h := self.head.headers[i]
+            if eq_bytes_ci(self.raw, h.name.start_i32(), h.name.len_i32(), name) {
+                return .Some(bytes.decode_range(self.raw, h.value.start_i32(), h.value.end_i32()).unwrap_or_default())
+            }
+        }
+        .None
+    }
+
+    @no_alloc
+    pub fn has_header(&self, name: &str) -> bool {
+        for i in 0..self.head.header_count {
+            h := self.head.headers[i]
+            if eq_bytes_ci(self.raw, h.name.start_i32(), h.name.len_i32(), name) {
+                return true
+            }
+        }
+        false
+    }
+
+    @no_alloc
+    pub fn host_bytes(&self) -> Option<&[]u8> from self {
+        if self.head.host_idx < i16(0) { return .None }
+        .Some(self.head.headers[i32(self.head.host_idx)].value.slice(self.raw))
+    }
+
+    @no_alloc
+    pub fn content_type_bytes(&self) -> Option<&[]u8> from self {
+        if self.head.ct_idx < i16(0) { return .None }
+        .Some(self.head.headers[i32(self.head.ct_idx)].value.slice(self.raw))
+    }
+
+    @no_alloc
+    pub fn ws_key_bytes(&self) -> Option<&[]u8> from self {
+        if self.head.ws_key_idx < i16(0) { return .None }
+        .Some(self.head.headers[i32(self.head.ws_key_idx)].value.slice(self.raw))
+    }
+
+    // --- Cookies ---
+
+    @no_alloc
+    pub fn cookie_bytes(&self, name: &str) -> Option<&[]u8> from self {
+        if self.head.cookie_idx < i16(0) { return .None }
+        for i in i32(self.head.cookie_idx)..self.head.header_count {
+            h := self.head.headers[i]
+            if eq_bytes_ci(self.raw, h.name.start_i32(), h.name.len_i32(), "cookie") {
+                if .Some(sp) := find_cookie_in_header(self.raw, h.value, name) {
+                    return .Some(sp.slice(self.raw))
+                }
+            }
+        }
+        .None
+    }
+
+    pub fn cookie(&self, name: &str) -> Option<string> {
+        if self.head.cookie_idx < i16(0) { return .None }
+        for i in i32(self.head.cookie_idx)..self.head.header_count {
+            h := self.head.headers[i]
+            if eq_bytes_ci(self.raw, h.name.start_i32(), h.name.len_i32(), "cookie") {
+                if .Some(sp) := find_cookie_in_header(self.raw, h.value, name) {
+                    return .Some(bytes.decode_range(self.raw, sp.start_i32(), sp.end_i32()).unwrap_or_default())
+                }
+            }
+        }
+        .None
+    }
+
+    // --- Auth ---
+
+    @no_alloc
+    pub fn bearer_token_bytes(&self) -> Option<&[]u8> from self {
+        if self.head.auth_idx < i16(0) { return .None }
+        h := self.head.headers[i32(self.head.auth_idx)]
+        match parse_bearer_span(self.raw, h.value) {
+            .Some(sp) => .Some(sp.slice(self.raw)),
+            .None => .None,
+        }
+    }
+
+    pub fn bearer_token(&self) -> Option<string> {
+        if self.head.auth_idx < i16(0) { return .None }
+        h := self.head.headers[i32(self.head.auth_idx)]
+        match parse_bearer_span(self.raw, h.value) {
+            .Some(sp) => .Some(bytes.decode_range(self.raw, sp.start_i32(), sp.end_i32()).unwrap_or_default()),
+            .None => .None,
+        }
+    }
+
+    pub fn basic_auth(&self) -> Option<(string, string)> {
+        if self.head.auth_idx < i16(0) { return .None }
+        h := self.head.headers[i32(self.head.auth_idx)]
+        parse_basic_auth(self.raw, h.value)
+    }
+
+    // --- Body, JSON, Form & Multipart ---
+
+    @inline(always)
+    @no_alloc
+    pub fn body(&self) -> &[]u8 from self { self.body_buf }
+
+    pub fn body_string(&self) -> Result<string, sys.IoError> {
+        bytes.decode(self.body_buf)
+    }
+
+    pub fn json<T: json.Decode + Storable>(&self) -> Result<T, string> {
+        match json.from_bytes<T>(self.body_buf.clone()) {
+            .Ok(v) => .Ok(v),
+            .Err(e) => .Err(e.str()),
+        }
+    }
+
+    pub fn json_doc(&self) -> Result<json.Doc, json.JsonError> {
+        json.Doc::parse_utf8(self.body_buf.clone())
+    }
+
+    pub fn form_field(&self, key: &str) -> Option<string> {
+        sp := Span::new(0, self.body_buf.len)
+        match find_query_param(self.body_buf, sp, key) {
+            .Some(vsp) => .Some(percent_decode(self.body_buf, vsp.start_i32(), vsp.len_i32(), true)),
+            .None => .None,
+        }
+    }
+
+    pub fn parse_multipart(&self) -> Result<[]MultipartPart, string> {
+        ct := match self.content_type_bytes() {
+            .Some(v) => v,
+            .None => { return .Err("missing Content-Type header") },
+        }
+        parse_multipart(ct, self.body_buf)
+    }
+
+    // --- Peer & Per-Request Locals ---
+
+    @inline(always)
+    @no_alloc
+    pub fn remote_ip_u32(&self) -> u32 { self.remote_ip }
+
+    @inline(always)
+    @no_alloc
+    pub fn remote_port(&self) -> u16 { self.remote_port }
+
+    pub fn remote_ip_str(&self) -> string {
+        a := self.remote_ip.shr(24).bit_and(u32(255))
+        b := self.remote_ip.shr(16).bit_and(u32(255))
+        c := self.remote_ip.shr(8).bit_and(u32(255))
+        d := self.remote_ip.bit_and(u32(255))
+        f"{a}.{b}.{c}.{d}"
+    }
+
+    pub fn set_local(&mut self, key: &str, value: &str) {
+        self.locals.set(key, value)
+    }
+
+    pub fn local(&self, key: &str) -> Option<&str> from self {
+        self.locals.get(key)
+    }
+}

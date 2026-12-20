@@ -1,0 +1,870 @@
+// kurir.router — Data-oriented flat compiled HTTP router.
+//
+// Tier 1: O(1) open-addressed FNV-1a static route table (single cache-line hit).
+// Tier 2: Flat contiguous SoA segment radix trie (zero Box/pointer chasing)
+//         supporting `:param` captures and `*wildcard` catch-alls.
+// Also supports route groups, per-route & global middleware, automatic
+// 405 Method Not Allowed with `Allow:` header, OPTIONS, WebSocket routes,
+// static file mounts, CORS, Security Headers, Gzip, Rate Limiting, and Logging.
+
+import std.bytes as bytes
+import .http.{
+    Method, Params, Span, append_str, eq_bytes_str, fnv1a_bytes, fnv1a_str,
+}
+import .middleware.{
+    CompressionConfig, CorsConfig, RateLimitConfig, SecurityHeaders,
+}
+import .request.{ Request }
+import .response.{ Response }
+
+pub type HandlerFn = fn(&mut Request, &mut Response)
+pub type BeforeMwFn = fn(&mut Request, &mut Response) -> bool
+pub type AfterMwFn = fn(&mut Request, &mut Response)
+
+// WebSocket message callback: (conn_id, is_binary, payload, reply_out) -> bool (keep open)
+pub type WsMessageFn = fn(u64, bool, &[]u8, &mut []u8) -> bool
+
+pub struct StaticMount {
+    prefix: string,
+    root_dir: string,
+    index_file: string,
+    cache_control: string,
+    enable_cache: bool,
+}
+
+impl StaticMount {
+    pub fn new(prefix: &str, root_dir: &str) -> Self {
+        Self {
+            prefix: prefix.clone(),
+            root_dir: root_dir.clone(),
+            index_file: "index.html",
+            cache_control: "public, max-age=3600",
+            enable_cache: true,
+        }
+    }
+
+    pub fn with_index(move mut self, index: &str) -> Self {
+        self.index_file = index.clone()
+        self
+    }
+
+    pub fn with_cache_control(move mut self, cc: &str) -> Self {
+        self.cache_control = cc.clone()
+        self
+    }
+}
+
+// Builder registration record (compiled into flat tables before serving).
+struct RawRoute {
+    method: Method,
+    pattern: string,
+    handler: HandlerFn,
+    before_mw: []BeforeMwFn,
+    after_mw: []AfterMwFn,
+}
+
+struct RawWsRoute {
+    path: string,
+    handler: WsMessageFn,
+}
+
+pub struct Router {
+    routes: []RawRoute,
+    ws_routes: []RawWsRoute,
+    global_before: []BeforeMwFn,
+    global_after: []AfterMwFn,
+    not_found_handler: Option<HandlerFn>,
+    method_not_allowed_handler: Option<HandlerFn>,
+    cors: Option<CorsConfig>,
+    security: Option<SecurityHeaders>,
+    compression: Option<CompressionConfig>,
+    rate_limit: Option<RateLimitConfig>,
+    static_mounts: []StaticMount,
+    request_id: bool,
+    access_log: bool,
+    auto_options: bool,
+    prefix: string,
+}
+
+impl Router {
+    pub fn new() -> Self {
+        Self {
+            routes: [],
+            ws_routes: [],
+            global_before: [],
+            global_after: [],
+            not_found_handler: .None,
+            method_not_allowed_handler: .None,
+            cors: .None,
+            security: .None,
+            compression: .None,
+            rate_limit: .None,
+            static_mounts: [],
+            request_id: false,
+            access_log: false,
+            auto_options: true,
+            prefix: "",
+        }
+    }
+
+    // --- Route registration ---
+
+    pub fn route(&mut self, method: Method, pattern: &str, handler: HandlerFn) -> &mut Self from self {
+        full := join_route_prefix(self.prefix.as_str(), pattern)
+        self.routes.push(RawRoute {
+            method: method,
+            pattern: full,
+            handler: handler,
+            before_mw: [],
+            after_mw: [],
+        })
+        self
+    }
+
+    pub fn route_with(
+        &mut self,
+        method: Method,
+        pattern: &str,
+        handler: HandlerFn,
+        before: &[]BeforeMwFn,
+        after: &[]AfterMwFn,
+    ) -> &mut Self from self {
+        full := join_route_prefix(self.prefix.as_str(), pattern)
+        mut b: []BeforeMwFn = []
+        for f in before { b.push(f) }
+        mut a: []AfterMwFn = []
+        for f in after { a.push(f) }
+        self.routes.push(RawRoute {
+            method: method,
+            pattern: full,
+            handler: handler,
+            before_mw: b,
+            after_mw: a,
+        })
+        self
+    }
+
+    pub fn get(&mut self, pattern: &str, handler: HandlerFn) -> &mut Self from self {
+        self.route(.Get, pattern, handler)
+    }
+
+    pub fn post(&mut self, pattern: &str, handler: HandlerFn) -> &mut Self from self {
+        self.route(.Post, pattern, handler)
+    }
+
+    pub fn put(&mut self, pattern: &str, handler: HandlerFn) -> &mut Self from self {
+        self.route(.Put, pattern, handler)
+    }
+
+    pub fn delete(&mut self, pattern: &str, handler: HandlerFn) -> &mut Self from self {
+        self.route(.Delete, pattern, handler)
+    }
+
+    pub fn patch(&mut self, pattern: &str, handler: HandlerFn) -> &mut Self from self {
+        self.route(.Patch, pattern, handler)
+    }
+
+    pub fn head(&mut self, pattern: &str, handler: HandlerFn) -> &mut Self from self {
+        self.route(.Head, pattern, handler)
+    }
+
+    pub fn options(&mut self, pattern: &str, handler: HandlerFn) -> &mut Self from self {
+        self.route(.Options, pattern, handler)
+    }
+
+    pub fn any(&mut self, pattern: &str, handler: HandlerFn) -> &mut Self from self {
+        _ := self.route(.Get, pattern, handler)
+        _ := self.route(.Post, pattern, handler)
+        _ := self.route(.Put, pattern, handler)
+        _ := self.route(.Delete, pattern, handler)
+        _ := self.route(.Patch, pattern, handler)
+        _ := self.route(.Head, pattern, handler)
+        self
+    }
+
+    // Scoped route group helper: runs `configure` with an active path prefix.
+    pub fn group(&mut self, prefix: &str, configure: fn(&mut Router)) -> &mut Self from self {
+        saved := self.prefix.clone()
+        self.prefix = join_route_prefix(saved.as_str(), prefix)
+        configure(self)
+        self.prefix = saved
+        self
+    }
+
+    // Register a WebSocket endpoint.
+    pub fn ws(&mut self, path: &str, handler: WsMessageFn) -> &mut Self from self {
+        full := join_route_prefix(self.prefix.as_str(), path)
+        self.ws_routes.push(RawWsRoute { path: full, handler: handler })
+        self
+    }
+
+    // --- Middleware & built-in features ---
+
+    pub fn use_before(&mut self, mw: BeforeMwFn) -> &mut Self {
+        self.global_before.push(mw)
+        self
+    }
+
+    pub fn use_after(&mut self, mw: AfterMwFn) -> &mut Self {
+        self.global_after.push(mw)
+        self
+    }
+
+    pub fn with_cors(&mut self, move cfg: CorsConfig) -> &mut Self {
+        self.cors = .Some(move cfg)
+        self
+    }
+
+    pub fn with_security_headers(&mut self, move cfg: SecurityHeaders) -> &mut Self {
+        self.security = .Some(move cfg)
+        self
+    }
+
+    pub fn with_compression(&mut self, move cfg: CompressionConfig) -> &mut Self {
+        self.compression = .Some(move cfg)
+        self
+    }
+
+    pub fn with_rate_limit(&mut self, move cfg: RateLimitConfig) -> &mut Self {
+        self.rate_limit = .Some(move cfg)
+        self
+    }
+
+    pub fn with_request_id(&mut self, enabled: bool) -> &mut Self {
+        self.request_id = enabled
+        self
+    }
+
+    pub fn with_access_log(&mut self, enabled: bool) -> &mut Self {
+        self.access_log = enabled
+        self
+    }
+
+    pub fn mount_static(&mut self, move mount: StaticMount) -> &mut Self {
+        self.static_mounts.push(move mount)
+        self
+    }
+
+    pub fn static_dir(&mut self, prefix: &str, root_dir: &str) -> &mut Self from self {
+        self.static_mounts.push(StaticMount::new(prefix, root_dir))
+        self
+    }
+
+    pub fn not_found(&mut self, handler: HandlerFn) -> &mut Self {
+        self.not_found_handler = .Some(handler)
+        self
+    }
+
+    pub fn method_not_allowed(&mut self, handler: HandlerFn) -> &mut Self {
+        self.method_not_allowed_handler = .Some(handler)
+        self
+    }
+
+    pub fn compile(&self) -> CompiledRouter {
+        compile_router(self)
+    }
+}
+
+fn join_route_prefix(prefix: &str, pattern: &str) -> string {
+    if prefix.len == 0 {
+        if pattern.len == 0 { return "/" }
+        return pattern.clone()
+    }
+    if pattern.len == 0 || pattern == "/" {
+        return prefix.clone()
+    }
+    mut out: []u8 = []
+    mut plen := prefix.len
+    while plen > 1 && prefix[plen - 1] == b'/' { plen -= 1 }
+    append_str(&mut out, &prefix[0..plen])
+    if pattern[0] != b'/' { out.push(b'/') }
+    append_str(&mut out, pattern)
+    bytes.decode(&out).unwrap_or_default()
+}
+
+fn is_dynamic_pattern(pattern: &str) -> bool {
+    for i in 0..pattern.len {
+        b := pattern[i]
+        if b == b':' || b == b'*' { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Compiled Flat Data-Oriented Router (Sendable + Sync, immutable, zero-alloc match)
+// ---------------------------------------------------------------------------
+
+pub struct RouteEntry {
+    handlers: [Option<HandlerFn>; 10],
+    allowed_mask: u16,
+    before_start: i32,
+    before_len: i32,
+    after_start: i32,
+    after_len: i32,
+}
+
+impl RouteEntry {
+    fn empty() -> Self {
+        Self {
+            handlers: [.None; 10],
+            allowed_mask: u16(0),
+            before_start: 0,
+            before_len: 0,
+            after_start: 0,
+            after_len: 0,
+        }
+    }
+}
+
+// Open-addressed hash table slot for O(1) static route lookup.
+pub struct StaticSlot {
+    hash: u64,
+    path_start: u32,
+    path_len: u32,
+    route_idx: i32, // -1 = empty
+}
+
+// Flat SoA trie node (all children referenced by dense i32 index).
+const NODE_ROOT: u8 = u8(0)
+const NODE_STATIC: u8 = u8(1)
+const NODE_PARAM: u8 = u8(2)
+const NODE_WILDCARD: u8 = u8(3)
+
+pub struct TrieNode {
+    kind: u8,
+    seg_start: u32, // offset into seg_pool (static) or param_names (param/wildcard)
+    seg_len: u32,
+    first_child: i32, // static children linked list
+    next_sibling: i32,
+    param_child: i32,
+    wild_child: i32,
+    route_idx: i32, // -1 = non-terminal
+}
+
+impl TrieNode {
+    fn empty(kind: u8) -> Self {
+        Self {
+            kind: kind,
+            seg_start: u32(0),
+            seg_len: u32(0),
+            first_child: -1,
+            next_sibling: -1,
+            param_child: -1,
+            wild_child: -1,
+            route_idx: -1,
+        }
+    }
+}
+
+pub struct CompiledWsRoute {
+    path: string,
+    handler: WsMessageFn,
+}
+
+@derive(Eq)
+pub enum MatchKind {
+    Found(i32), // index into CompiledRouter.routes
+    MethodNotAllowed(u16), // bitmask of allowed methods
+    NotFound,
+}
+
+pub struct CompiledRouter {
+    // Tier 1: O(1) static hash table
+    static_slots: []StaticSlot,
+    static_mask: u64,
+    static_paths: []u8,
+
+    // Tier 2: Flat contiguous SoA segment trie
+    nodes: []TrieNode,
+    seg_pool: []u8,
+    param_names: []u8,
+    has_dynamic: bool,
+
+    // Dense route table + flattened per-route middleware arrays
+    routes: []RouteEntry,
+    route_before: []BeforeMwFn,
+    route_after: []AfterMwFn,
+
+    // Global middleware & built-ins
+    global_before: []BeforeMwFn,
+    global_after: []AfterMwFn,
+    not_found_handler: Option<HandlerFn>,
+    method_not_allowed_handler: Option<HandlerFn>,
+    cors: Option<CorsConfig>,
+    security: Option<SecurityHeaders>,
+    compression: Option<CompressionConfig>,
+    rate_limit: Option<RateLimitConfig>,
+    static_mounts: []StaticMount,
+    ws_routes: []CompiledWsRoute,
+    request_id: bool,
+    access_log: bool,
+    auto_options: bool,
+    // Fast-path flags computed once at router compile time
+    fast_flush_global: bool,
+    fast_zero_mw: bool,
+}
+
+impl CompiledRouter {
+    @inline(always)
+    pub fn allow_fast_flush(&self, route_idx: i32, client_accepts_gzip: bool) -> bool {
+        if !self.fast_flush_global { return false }
+        if client_accepts_gzip && self.compression.is_some() { return false }
+        if route_idx >= 0 && self.routes[route_idx].after_len > 0 { return false }
+        true
+    }
+
+    @inline(always)
+    pub fn param_names_slice(&self) -> &[]u8 from self { &self.param_names }
+
+    pub fn find_ws_handler(&self, path: &[]u8) -> Option<WsMessageFn> {
+        for i in 0..self.ws_routes.len {
+            if eq_bytes_str(path, 0, path.len, self.ws_routes[i].path.as_str()) {
+                return .Some(self.ws_routes[i].handler)
+            }
+        }
+        .None
+    }
+
+    // Zero-allocation two-tier route match:
+    // 1. O(1) static hash table lookup (single cache line for static routes)
+    // 2. Flat contiguous trie traversal (for `:param` & `*wildcard` routes)
+    @no_alloc
+    pub fn match_route(
+        &self,
+        method: Method,
+        raw: &[]u8,
+        path_span: Span,
+        out_params: &mut Params,
+    ) -> MatchKind {
+        out_params.clear()
+        pstart := path_span.start_i32()
+        plen := path_span.len_i32()
+        if plen <= 0 { return .NotFound }
+
+        // Normalize trailing slash if plen > 1
+        eff_len := if plen > 1 && raw[pstart + plen - 1] == b'/' { plen - 1 } else { plen }
+
+        // --- Tier 1: O(1) Static Hash Table ---
+        if self.static_slots.len > 0 {
+            h := fnv1a_bytes(raw, pstart, eff_len)
+            mut idx := i32(h.bit_and(self.static_mask))
+            while true {
+                slot := self.static_slots[idx]
+                if slot.route_idx < 0 { break }
+                if slot.hash == h && i32(slot.path_len) == eff_len {
+                    if slices_eq(raw, pstart, &self.static_paths, i32(slot.path_start), eff_len) {
+                        return check_route_method(&self.routes[slot.route_idx], slot.route_idx, method)
+                    }
+                }
+                idx = i32(u64(idx + 1).bit_and(self.static_mask))
+            }
+        }
+
+        // --- Tier 2: Flat Contiguous Trie ---
+        if !self.has_dynamic || self.nodes.len == 0 {
+            return .NotFound
+        }
+        match_trie_recursive(
+            &self.nodes, &self.seg_pool, &self.routes,
+            0, raw, pstart, pstart + eff_len, method, out_params,
+        )
+    }
+
+    // Format RFC 9110 Allow header value from allowed_mask bitmask.
+    pub fn format_allow_header(mask: u16, out: &mut []u8) {
+        out.clear()
+        methods: [Method; 9] = [
+            .Get, .Head, .Post, .Put, .Delete, .Patch, .Options, .Connect, .Trace,
+        ]
+        mut first := true
+        for m in methods {
+            bit := m.bit()
+            has := mask.bit_and(bit) != u16(0) || (m == .Head && mask.bit_and(Method.Get.bit()) != u16(0))
+            if has {
+                if !first { append_str(out, ", ") }
+                first = false
+                append_str(out, m.as_str().as_str())
+            }
+        }
+    }
+}
+
+@inline(always)
+@no_alloc
+fn slices_eq(a: &[]u8, a_start: i32, b: &[]u8, b_start: i32, len: i32) -> bool {
+    for i in 0..len {
+        if a[a_start + i] != b[b_start + i] { return false }
+    }
+    true
+}
+
+@inline(always)
+@no_alloc
+fn check_route_method(entry: &RouteEntry, route_idx: i32, method: Method) -> MatchKind {
+    midx := method.index()
+    if entry.handlers[midx].is_some() {
+        return .Found(route_idx)
+    }
+    // RFC 9110: HEAD falls back to GET handler automatically
+    if midx == 1 && entry.handlers[0].is_some() {
+        return .Found(route_idx)
+    }
+    .MethodNotAllowed(entry.allowed_mask)
+}
+
+@no_alloc
+fn match_trie_recursive(
+    nodes: &[]TrieNode,
+    seg_pool: &[]u8,
+    routes: &[]RouteEntry,
+    node_idx: i32,
+    raw: &[]u8,
+    pos: i32,
+    end: i32,
+    method: Method,
+    out_params: &mut Params,
+) -> MatchKind {
+    // Skip leading '/'
+    mut p := pos
+    if p < end && raw[p] == b'/' { p += 1 }
+
+    // Reached end of path
+    if p >= end {
+        ridx := nodes[node_idx].route_idx
+        if ridx >= 0 {
+            return check_route_method(&routes[ridx], ridx, method)
+        }
+        // Check wildcard child matching empty remainder (e.g. /files/*path on /files)
+        w := nodes[node_idx].wild_child
+        if w >= 0 && nodes[w].route_idx >= 0 {
+            wn := nodes[w]
+            out_params.push(wn.seg_start, wn.seg_len, u32(p), u32(0))
+            return check_route_method(&routes[wn.route_idx], wn.route_idx, method)
+        }
+        return .NotFound
+    }
+
+    // Extract current segment [p..seg_end]
+    mut seg_end := p
+    while seg_end < end && raw[seg_end] != b'/' { seg_end += 1 }
+    seg_len := seg_end - p
+
+    // Priority 1: Static child match
+    mut child := nodes[node_idx].first_child
+    while child >= 0 {
+        cn := nodes[child]
+        if i32(cn.seg_len) == seg_len && slices_eq(raw, p, seg_pool, i32(cn.seg_start), seg_len) {
+            res := match_trie_recursive(nodes, seg_pool, routes, child, raw, seg_end, end, method, out_params)
+            match res {
+                .NotFound => {},
+                _ => { return res },
+            }
+            break
+        }
+        child = cn.next_sibling
+    }
+
+    // Priority 2: `:param` child match
+    pc := nodes[node_idx].param_child
+    if pc >= 0 {
+        saved_count := out_params.count
+        pn := nodes[pc]
+        out_params.push(pn.seg_start, pn.seg_len, u32(p), u32(seg_len))
+        res := match_trie_recursive(nodes, seg_pool, routes, pc, raw, seg_end, end, method, out_params)
+        match res {
+            .NotFound => {},
+            _ => { return res },
+        }
+        out_params.count = saved_count
+    }
+
+    // Priority 3: `*wildcard` catch-all child match
+    wc := nodes[node_idx].wild_child
+    if wc >= 0 && nodes[wc].route_idx >= 0 {
+        wn := nodes[wc]
+        out_params.push(wn.seg_start, wn.seg_len, u32(p), u32(end - p))
+        return check_route_method(&routes[wn.route_idx], wn.route_idx, method)
+    }
+
+    .NotFound
+}
+
+// ---------------------------------------------------------------------------
+// Router Compiler (runs once before server startup)
+// ---------------------------------------------------------------------------
+
+fn normalize_pattern(pattern: &str) -> string {
+    if pattern.len == 0 { return "/" }
+    mut end := pattern.len
+    while end > 1 && pattern[end - 1] == b'/' { end -= 1 }
+    if pattern[0] == b'/' {
+        return (&pattern[0..end]).clone()
+    }
+    mut out: []u8 = []
+    out.push(b'/')
+    append_str(&mut out, &pattern[0..end])
+    bytes.decode(&out).unwrap_or_default()
+}
+
+fn compile_router(b: &Router) -> CompiledRouter {
+    mut routes: []RouteEntry = []
+    mut route_before: []BeforeMwFn = []
+    mut route_after: []AfterMwFn = []
+
+    // Separate static vs dynamic routes; deduplicate patterns across methods!
+    mut static_patterns: []string = []
+    mut static_route_ids: []i32 = []
+
+    mut nodes: []TrieNode = []
+    nodes.push(TrieNode::empty(NODE_ROOT))
+    mut seg_pool: []u8 = []
+    mut param_names: []u8 = []
+    mut has_dynamic := false
+
+    for r in &b.routes {
+        norm := normalize_pattern(r.pattern.as_str())
+        if !is_dynamic_pattern(norm.as_str()) {
+            // Find existing static route entry for this path
+            mut existing := -1
+            for i in 0..static_patterns.len {
+                if static_patterns[i] == norm {
+                    existing = static_route_ids[i]
+                    break
+                }
+            }
+            if existing < 0 {
+                existing = routes.len
+                routes.push(RouteEntry::empty())
+                static_patterns.push(norm.clone())
+                static_route_ids.push(existing)
+            }
+            apply_raw_route(&mut routes[existing], r, &mut route_before, &mut route_after)
+        } else {
+            has_dynamic = true
+            node_idx := insert_trie_path(&mut nodes, &mut seg_pool, &mut param_names, norm.as_str())
+            mut ridx := nodes[node_idx].route_idx
+            if ridx < 0 {
+                ridx = routes.len
+                routes.push(RouteEntry::empty())
+                nodes[node_idx].route_idx = ridx
+            }
+            apply_raw_route(&mut routes[ridx], r, &mut route_before, &mut route_after)
+        }
+    }
+
+    // Build open-addressed power-of-2 static hash table (<= 50% load factor)
+    mut cap := 16
+    while cap < static_patterns.len * 3 { cap = cap * 2 }
+    mut static_slots: []StaticSlot = []
+    mut static_paths: []u8 = []
+    if static_patterns.len > 0 {
+        static_slots.reserve(cap)
+        for _ in 0..cap {
+            static_slots.push(StaticSlot { hash: u64(0), path_start: u32(0), path_len: u32(0), route_idx: -1 })
+        }
+        mask := u64(cap - 1)
+        for i in 0..static_patterns.len {
+            p := &static_patterns[i]
+            pstart := u32(static_paths.len)
+            append_str(&mut static_paths, p.as_str())
+            h := fnv1a_str(p.as_str())
+            mut slot_idx := i32(h.bit_and(mask))
+            while static_slots[slot_idx].route_idx >= 0 {
+                slot_idx = i32(u64(slot_idx + 1).bit_and(mask))
+            }
+            static_slots[slot_idx] = StaticSlot {
+                hash: h,
+                path_start: pstart,
+                path_len: u32(p.len),
+                route_idx: static_route_ids[i],
+            }
+        }
+    }
+
+    // Clone configs and middlewares
+    mut g_before: []BeforeMwFn = []
+    for f in &b.global_before { g_before.push(f) }
+    mut g_after: []AfterMwFn = []
+    for f in &b.global_after { g_after.push(f) }
+    mut mounts: []StaticMount = []
+    for m in &b.static_mounts {
+        mounts.push(StaticMount {
+            prefix: m.prefix.clone(),
+            root_dir: m.root_dir.clone(),
+            index_file: m.index_file.clone(),
+            cache_control: m.cache_control.clone(),
+            enable_cache: m.enable_cache,
+        })
+    }
+    mut ws_out: []CompiledWsRoute = []
+    for w in &b.ws_routes {
+        ws_out.push(CompiledWsRoute {
+            path: normalize_pattern(w.path.as_str()),
+            handler: w.handler,
+        })
+    }
+
+    cors_c := match &b.cors {
+        .Some(c) => .Some(CorsConfig {
+            allow_origin: c.allow_origin.clone(),
+            allow_methods: c.allow_methods.clone(),
+            allow_headers: c.allow_headers.clone(),
+            expose_headers: c.expose_headers.clone(),
+            max_age_secs: c.max_age_secs,
+            allow_credentials: c.allow_credentials,
+        }),
+        .None => .None,
+    }
+    sec_c := match &b.security {
+        .Some(s) => .Some(SecurityHeaders {
+            content_type_nosniff: s.content_type_nosniff,
+            frame_options: s.frame_options.clone(),
+            referrer_policy: s.referrer_policy.clone(),
+            hsts_max_age: s.hsts_max_age,
+            xss_protection: s.xss_protection,
+        }),
+        .None => .None,
+    }
+    comp_c := match &b.compression {
+        .Some(c) => .Some(CompressionConfig { min_bytes: c.min_bytes }),
+        .None => .None,
+    }
+    rl_c := match &b.rate_limit {
+        .Some(r) => .Some(RateLimitConfig {
+            requests_per_sec: r.requests_per_sec,
+            burst: r.burst,
+            table_bits: r.table_bits,
+        }),
+        .None => .None,
+    }
+
+    fast_global := g_after.len == 0 && !b.access_log
+    fast_zero := fast_global && g_before.len == 0 && !b.request_id &&
+        cors_c.is_none() && sec_c.is_none() && comp_c.is_none() && rl_c.is_none()
+
+    CompiledRouter {
+        static_slots: static_slots,
+        static_mask: if cap > 0 { u64(cap - 1) } else { u64(0) },
+        static_paths: static_paths,
+        nodes: nodes,
+        seg_pool: seg_pool,
+        param_names: param_names,
+        has_dynamic: has_dynamic,
+        routes: routes,
+        route_before: route_before,
+        route_after: route_after,
+        global_before: g_before,
+        global_after: g_after,
+        not_found_handler: b.not_found_handler,
+        method_not_allowed_handler: b.method_not_allowed_handler,
+        cors: cors_c,
+        security: sec_c,
+        compression: comp_c,
+        rate_limit: rl_c,
+        static_mounts: mounts,
+        ws_routes: ws_out,
+        request_id: b.request_id,
+        access_log: b.access_log,
+        auto_options: b.auto_options,
+        fast_flush_global: fast_global,
+        fast_zero_mw: fast_zero,
+    }
+}
+
+fn apply_raw_route(
+    entry: &mut RouteEntry,
+    r: &RawRoute,
+    route_before: &mut []BeforeMwFn,
+    route_after: &mut []AfterMwFn,
+) {
+    midx := r.method.index()
+    entry.handlers[midx] = .Some(r.handler)
+    entry.allowed_mask = entry.allowed_mask.bit_or(r.method.bit())
+    if r.before_mw.len > 0 && entry.before_len == 0 {
+        entry.before_start = route_before.len
+        entry.before_len = r.before_mw.len
+        for f in &r.before_mw { route_before.push(f) }
+    }
+    if r.after_mw.len > 0 && entry.after_len == 0 {
+        entry.after_start = route_after.len
+        entry.after_len = r.after_mw.len
+        for f in &r.after_mw { route_after.push(f) }
+    }
+}
+
+fn insert_trie_path(
+    nodes: &mut []TrieNode,
+    seg_pool: &mut []u8,
+    param_names: &mut []u8,
+    pattern: &str,
+) -> i32 {
+    mut cur := 0
+    mut pos := 0
+    end := pattern.len
+    while pos < end {
+        if pattern[pos] == b'/' {
+            pos += 1
+            if pos >= end { break }
+        }
+        mut seg_end := pos
+        while seg_end < end && pattern[seg_end] != b'/' { seg_end += 1 }
+        seg := &pattern[pos..seg_end]
+        if seg.len > 0 {
+            if seg[0] == b'*' {
+                name := if seg.len > 1 { &seg[1..seg.len] } else { "wildcard" }
+                if nodes[cur].wild_child < 0 {
+                    pstart := u32(param_names.len)
+                    append_str(param_names, name)
+                    idx := nodes.len
+                    mut wn := TrieNode::empty(NODE_WILDCARD)
+                    wn.seg_start = pstart
+                    wn.seg_len = u32(name.len)
+                    nodes.push(wn)
+                    nodes[cur].wild_child = idx
+                }
+                cur = nodes[cur].wild_child
+                break
+            } else if seg[0] == b':' {
+                name := if seg.len > 1 { &seg[1..seg.len] } else { "param" }
+                if nodes[cur].param_child < 0 {
+                    pstart := u32(param_names.len)
+                    append_str(param_names, name)
+                    idx := nodes.len
+                    mut pn := TrieNode::empty(NODE_PARAM)
+                    pn.seg_start = pstart
+                    pn.seg_len = u32(name.len)
+                    nodes.push(pn)
+                    nodes[cur].param_child = idx
+                }
+                cur = nodes[cur].param_child
+            } else {
+                // Find existing static child
+                mut found := -1
+                mut ch := nodes[cur].first_child
+                while ch >= 0 {
+                    cn := nodes[ch]
+                    if eq_bytes_str(seg_pool, i32(cn.seg_start), i32(cn.seg_len), seg) {
+                        found = ch
+                        break
+                    }
+                    ch = cn.next_sibling
+                }
+                if found < 0 {
+                    sstart := u32(seg_pool.len)
+                    append_str(seg_pool, seg)
+                    idx := nodes.len
+                    mut sn := TrieNode::empty(NODE_STATIC)
+                    sn.seg_start = sstart
+                    sn.seg_len = u32(seg.len)
+                    sn.next_sibling = nodes[cur].first_child
+                    nodes.push(sn)
+                    nodes[cur].first_child = idx
+                    found = idx
+                }
+                cur = found
+            }
+        }
+        pos = seg_end
+    }
+    cur
+}

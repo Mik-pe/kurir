@@ -1,0 +1,324 @@
+// kurir.slab — Data-Oriented Structure-of-Arrays (SoA) Connection Table & Contiguous Read Slab.
+//
+// Zero per-connection heap allocations on the hot path:
+//   - Dense parallel hot arrays (fds, states, flags, generations, read_len, last_active_ms)
+//   - Contiguous pre-allocated `read_slab` (capacity * read_slot_size)
+//   - Dense sparse-set `active_slots` for O(active) idle timeout sweeping
+//   - O(1) free-list stack + 32-bit ABA generation tokens
+//   - Cold parallel arrays (tls_handles, overflow_in, overflow_out, ws_handlers) kept off hot cache lines
+capability unsafe
+
+import std.bytes as bytes
+import std.ffi as ffi
+import .router.{ WsMessageFn }
+
+pub const CONN_FREE: u8 = u8(0)
+pub const CONN_TLS_HS: u8 = u8(1)
+pub const CONN_HTTP: u8 = u8(2)
+pub const CONN_WS: u8 = u8(3)
+pub const CONN_CLOSING: u8 = u8(4)
+
+pub const CF_TLS: u8 = u8(1)
+pub const CF_WRITE_ARMED: u8 = u8(2)
+pub const CF_CLOSE_AFTER_WR: u8 = u8(4)
+pub const CF_OVERFLOW_IN: u8 = u8(8)
+pub const CF_TLS_WANT_WR_RD: u8 = u8(16) // TLS read/hs needs write readiness
+pub const CF_HAS_READ_REQ: u8 = u8(32) // at least 1 complete request processed
+
+pub struct ConnTable {
+    capacity: i32,
+    read_slot_size: i32,
+
+    // --- Hot parallel SoA arrays ---
+    fds: []i32,
+    states: []u8,
+    flags: []u8,
+    generations: []u32,
+    read_off: []i32,
+    read_len: []i32,
+    last_active_ms: []i64,
+    req_counts: []u32,
+    peer_ips: []u32,
+    peer_ports: []u16,
+
+    // --- Contiguous read memory slab ---
+    read_slab: []u8,
+
+    // --- Dense active set + O(1) free list ---
+    free_stack: []i32,
+    active_slots: []i32,
+    slot_active_pos: []i32,
+
+    // --- Cold parallel arrays (only touched on TLS, large payloads, backpressure, or WS) ---
+    tls_handles: [] *mut ffi.c_void,
+    overflow_in: [][]u8,
+    pending_out: [][]u8,
+    pending_out_off: []i32,
+    ws_handlers: []Option<WsMessageFn>,
+}
+
+impl ConnTable {
+    pub fn new(capacity: i32, read_slot_size: i32) -> Self {
+        cap := if capacity < 16 { 16 } else { capacity }
+        rsize := if read_slot_size < 1024 { 1024 } else { read_slot_size }
+
+        mut fds: []i32 = []
+        mut states: []u8 = []
+        mut flags: []u8 = []
+        mut generations: []u32 = []
+        mut read_off: []i32 = []
+        mut read_len: []i32 = []
+        mut last_active_ms: []i64 = []
+        mut req_counts: []u32 = []
+        mut peer_ips: []u32 = []
+        mut peer_ports: []u16 = []
+        mut free_stack: []i32 = []
+        mut active_slots: []i32 = []
+        mut slot_active_pos: []i32 = []
+        mut tls_handles: [] *mut ffi.c_void = []
+        mut overflow_in: [][]u8 = []
+        mut pending_out: [][]u8 = []
+        mut pending_out_off: []i32 = []
+        mut ws_handlers: []Option<WsMessageFn> = []
+
+        fds.reserve(cap)
+        states.reserve(cap)
+        flags.reserve(cap)
+        generations.reserve(cap)
+        read_off.reserve(cap)
+        read_len.reserve(cap)
+        last_active_ms.reserve(cap)
+        req_counts.reserve(cap)
+        peer_ips.reserve(cap)
+        peer_ports.reserve(cap)
+        free_stack.reserve(cap)
+        active_slots.reserve(cap)
+        slot_active_pos.reserve(cap)
+        tls_handles.reserve(cap)
+        overflow_in.reserve(cap)
+        pending_out.reserve(cap)
+        pending_out_off.reserve(cap)
+        ws_handlers.reserve(cap)
+
+        for i in 0..cap {
+            fds.push(-1)
+            states.push(CONN_FREE)
+            flags.push(u8(0))
+            generations.push(u32(1))
+            read_off.push(0)
+            read_len.push(0)
+            last_active_ms.push(0)
+            req_counts.push(u32(0))
+            peer_ips.push(u32(0))
+            peer_ports.push(u16(0))
+            free_stack.push(cap - 1 - i) // slot 0 on top of stack
+            slot_active_pos.push(-1)
+            tls_handles.push(ffi.null_mut<ffi.c_void>())
+            overflow_in.push([])
+            pending_out.push([])
+            pending_out_off.push(0)
+            ws_handlers.push(.None)
+        }
+
+        // Pre-allocate contiguous read slab in one allocation
+        read_slab := bytes.zeroed(cap * rsize)
+
+        Self {
+            capacity: cap,
+            read_slot_size: rsize,
+            fds: fds,
+            states: states,
+            flags: flags,
+            generations: generations,
+            read_off: read_off,
+            read_len: read_len,
+            last_active_ms: last_active_ms,
+            req_counts: req_counts,
+            peer_ips: peer_ips,
+            peer_ports: peer_ports,
+            read_slab: read_slab,
+            free_stack: free_stack,
+            active_slots: active_slots,
+            slot_active_pos: slot_active_pos,
+            tls_handles: tls_handles,
+            overflow_in: overflow_in,
+            pending_out: pending_out,
+            pending_out_off: pending_out_off,
+            ws_handlers: ws_handlers,
+        }
+    }
+
+    @inline(always)
+    pub fn active_count(&self) -> i32 { self.active_slots.len }
+
+    @inline(always)
+    pub fn make_token(&self, slot: i32) -> u64 {
+        u64(self.generations[slot]).shl(32).bit_or(u64(slot))
+    }
+
+    // Validate 64-bit event token against generation table (ABA-safe, O(1)).
+    @inline(always)
+    pub fn resolve_token(&self, token: u64) -> i32 {
+        slot := i32(token.bit_and(u64(0xFFFF_FFFF)))
+        if slot < 0 || slot >= self.capacity { return -1 }
+        if self.states[slot] == CONN_FREE { return -1 }
+        gen := u32(token.shr(32))
+        if self.generations[slot] != gen { return -1 }
+        slot
+    }
+
+    // O(1) slot acquisition from free-list. Returns slot index or -1 if full.
+    pub fn acquire(
+        &mut self,
+        fd: i32,
+        peer_ip: u32,
+        peer_port: u16,
+        is_tls: bool,
+        now_ms: i64,
+    ) -> i32 {
+        if self.free_stack.len == 0 { return -1 }
+        slot := self.free_stack.pop()
+        self.fds[slot] = fd
+        self.states[slot] = if is_tls { CONN_TLS_HS } else { CONN_HTTP }
+        self.flags[slot] = if is_tls { CF_TLS } else { u8(0) }
+        self.read_off[slot] = 0
+        self.read_len[slot] = 0
+        self.last_active_ms[slot] = now_ms
+        self.req_counts[slot] = u32(0)
+        self.peer_ips[slot] = peer_ip
+        self.peer_ports[slot] = peer_port
+        self.tls_handles[slot] = ffi.null_mut<ffi.c_void>()
+        self.overflow_in[slot].clear()
+        self.pending_out[slot].clear()
+        self.pending_out_off[slot] = 0
+        self.ws_handlers[slot] = .None
+
+        // Insert into dense active set
+        apos := self.active_slots.len
+        self.active_slots.push(slot)
+        self.slot_active_pos[slot] = apos
+        slot
+    }
+
+    // O(1) slot release back to free-list (bumps generation for ABA protection).
+    pub fn release(&mut self, slot: i32) {
+        if slot < 0 || slot >= self.capacity || self.states[slot] == CONN_FREE { return }
+        self.fds[slot] = -1
+        self.states[slot] = CONN_FREE
+        self.flags[slot] = u8(0)
+        self.generations[slot] = self.generations[slot].wrapping_add(u32(1))
+        if self.generations[slot] == u32(0) { self.generations[slot] = u32(1) }
+        self.read_off[slot] = 0
+        self.read_len[slot] = 0
+        self.tls_handles[slot] = ffi.null_mut<ffi.c_void>()
+        if self.overflow_in[slot].len > 0 {
+            self.overflow_in[slot].clear()
+            if self.overflow_in[slot].cap() > 65536 {
+                self.overflow_in[slot] = []
+            }
+        }
+        if self.pending_out[slot].len > 0 {
+            self.pending_out[slot].clear()
+            if self.pending_out[slot].cap() > 65536 {
+                self.pending_out[slot] = []
+            }
+        }
+        self.pending_out_off[slot] = 0
+        self.ws_handlers[slot] = .None
+
+        // O(1) swap-remove from dense active set
+        apos := self.slot_active_pos[slot]
+        if apos >= 0 {
+            last_idx := self.active_slots.len - 1
+            if apos != last_idx {
+                moved := self.active_slots[last_idx]
+                self.active_slots[apos] = moved
+                self.slot_active_pos[moved] = apos
+            }
+            _ := self.active_slots.pop()
+            self.slot_active_pos[slot] = -1
+        }
+        self.free_stack.push(slot)
+    }
+
+    @inline(always)
+    pub fn slab_base(&self, slot: i32) -> i32 {
+        slot * self.read_slot_size
+    }
+
+    @inline(always)
+    pub fn has_pending_out(&self, slot: i32) -> bool {
+        self.pending_out_off[slot] < self.pending_out[slot].len
+    }
+
+    // Append unsent bytes to a slot's pending write queue (only hit on partial write / EAGAIN).
+    pub fn queue_pending_out(&mut self, slot: i32, data: &[]u8, start: i32) {
+        if start >= data.len { return }
+        // Compact if already drained
+        if self.pending_out_off[slot] >= self.pending_out[slot].len {
+            self.pending_out[slot].clear()
+            self.pending_out_off[slot] = 0
+        }
+        bytes.extend_from_slice(&mut self.pending_out[slot], &data[start..data.len])
+    }
+
+    // Compact read slab slice for `slot` when partially consumed (for HTTP pipelining).
+    pub fn compact_read_slab(&mut self, slot: i32) {
+        off := self.read_off[slot]
+        rlen := self.read_len[slot]
+        if off == 0 { return }
+        if off >= rlen {
+            self.read_off[slot] = 0
+            self.read_len[slot] = 0
+            return
+        }
+        rem := rlen - off
+        base := slot * self.read_slot_size
+        unsafe {
+            dst := addr_of(&mut self.read_slab[0]).add(usize(base))
+            src := dst.add(usize(off))
+            ffi.copy_bytes(dst, src.cast_const(), usize(rem))
+        }
+        self.read_off[slot] = 0
+        self.read_len[slot] = rem
+    }
+
+    // Spill current read slab bytes into overflow_in[slot] when a request exceeds read_slot_size.
+    pub fn spill_read_to_overflow(&mut self, slot: i32) {
+        if self.flags[slot].bit_and(CF_OVERFLOW_IN) != u8(0) { return }
+        base := slot * self.read_slot_size
+        off := self.read_off[slot]
+        rlen := self.read_len[slot]
+        self.overflow_in[slot].clear()
+        if rlen > off {
+            bytes.extend_from_slice(&mut self.overflow_in[slot], &self.read_slab[(base + off)..(base + rlen)])
+        }
+        self.read_off[slot] = 0
+        self.read_len[slot] = self.overflow_in[slot].len
+        self.flags[slot] = self.flags[slot].bit_or(CF_OVERFLOW_IN)
+    }
+
+    pub fn compact_overflow_in(&mut self, slot: i32) {
+        off := self.read_off[slot]
+        rlen := self.overflow_in[slot].len
+        if off >= rlen {
+            // Return to fast slab!
+            self.overflow_in[slot].clear()
+            self.read_off[slot] = 0
+            self.read_len[slot] = 0
+            self.flags[slot] = self.flags[slot].bit_and(CF_OVERFLOW_IN.bit_not())
+            return
+        }
+        if off > 0 {
+            rem := rlen - off
+            unsafe {
+                dst := addr_of(&mut self.overflow_in[slot][0])
+                src := dst.add(usize(off))
+                ffi.copy_bytes(dst, src.cast_const(), usize(rem))
+            }
+            self.overflow_in[slot].truncate(rem)
+            self.read_off[slot] = 0
+            self.read_len[slot] = rem
+        }
+    }
+}

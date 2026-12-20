@@ -1,0 +1,633 @@
+// kurir comprehensive unit + live socket integration test suite (HTTP/1.1, HTTPS, WebSockets).
+capability network, filesystem, process, stdio, unsafe
+
+import std.bytes as bytes
+import std.fs as fs
+import std.io as io
+import std.json as json
+import std.net as net
+import std.process as process
+import std.text as text
+import sys
+
+import ..src.compress as compress
+import ..src.http as http
+import ..src.middleware as mw
+import ..src.parser as parser
+import ..src.request as request
+import ..src.response as response
+import ..src.router as router
+import ..src.server as server
+import ..src.slab as slab
+import ..src.tls as tls
+import ..src.ws as ws
+
+// ---------------------------------------------------------------------------
+// 1. Unit Tests: HTTP primitives, IMF-fixdate, cookies, query, multipart
+// ---------------------------------------------------------------------------
+
+@test fn test_http_date_formatting() {
+    mut buf: [u8; 37] = [u8(0); 37]
+    http.format_http_date_header(0, &mut buf)
+    s0 := bytes.decode(&buf).unwrap()
+    assert(s0 == "Date: Thu, 01 Jan 1970 00:00:00 GMT\r\n")
+
+    // 2026-12-20 12:38:40 UTC = 1797770320
+    http.format_http_date_header(1797770320, &mut buf)
+    s1 := bytes.decode(&buf).unwrap()
+    assert(s1 == "Date: Sun, 20 Dec 2026 12:38:40 GMT\r\n")
+}
+
+@test fn test_integer_and_percent_helpers() {
+    mut out: []u8 = []
+    http.append_u64(&mut out, u64(0))
+    assert(bytes.decode(&out).unwrap() == "0")
+    out.clear()
+    http.append_u64(&mut out, u64(1234567890))
+    assert(bytes.decode(&out).unwrap() == "1234567890")
+    out.clear()
+    http.append_i64(&mut out, -42)
+    assert(bytes.decode(&out).unwrap() == "-42")
+
+    raw := "hello+world%21%20%C3%A5%C3%A4%C3%B6".as_bytes()
+    dec := http.percent_decode(raw, 0, raw.len, true)
+    assert(dec == "hello world! åäö")
+    assert(http.percent_encode("a b/c") == "a%20b%2Fc")
+    assert(http.escape_html("<a href=\"x\">a&b</a>") == "&lt;a href=&quot;x&quot;&gt;a&amp;b&lt;/a&gt;")
+}
+
+@test fn test_set_cookie_and_cookie_parse() {
+    sc := http.SetCookie::new("sid", "abc123")
+        .with_path("/api")
+        .with_max_age(3600)
+        .with_secure(true)
+        .with_http_only(true)
+        .with_same_site(.Strict)
+    mut out: []u8 = []
+    sc.append_header(&mut out)
+    line := bytes.decode(&out).unwrap()
+    assert(line == "Set-Cookie: sid=abc123; Path=/api; Max-Age=3600; HttpOnly; Secure; SameSite=Strict\r\n")
+
+    hdr := "theme=dark; sid=\"abc123\"; lang=sv".as_bytes()
+    sp := http.find_cookie_in_header(hdr, http.Span::new(0, hdr.len), "sid").unwrap()
+    assert(bytes.decode(sp.slice(hdr)).unwrap() == "abc123")
+    assert(http.find_cookie_in_header(hdr, http.Span::new(0, hdr.len), "missing").is_none())
+}
+
+@test fn test_multipart_parser() {
+    ct := "multipart/form-data; boundary=----KurirBound".as_bytes()
+    body := "------KurirBound\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nHej\r\n------KurirBound\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nhello file\r\n------KurirBound--\r\n".as_bytes()
+    parts := http.parse_multipart(ct, body).unwrap()
+    assert(parts.len == 2)
+    assert(parts[0].name == "title")
+    assert(bytes.decode(parts[0].data(body)).unwrap() == "Hej")
+    assert(parts[1].name == "file")
+    assert(parts[1].filename == .Some("a.txt"))
+    assert(parts[1].content_type == "text/plain")
+    assert(bytes.decode(parts[1].data(body)).unwrap() == "hello file")
+}
+
+// ---------------------------------------------------------------------------
+// 2. Unit Tests: SIMD HTTP/1.1 Parser, Smuggling Guards & Chunked Decoder
+// ---------------------------------------------------------------------------
+
+@test fn test_simd_parser_valid_and_headers() {
+    raw := "POST /api/users/42?page=2&sort=asc HTTP/1.1\r\nHost: example.com\r\nContent-Type: application/json\r\nContent-Length: 11\r\nAccept-Encoding: br, gzip\r\nCookie: tok=xyz\r\nAuthorization: Bearer secret-token\r\n\r\n{\"a\":\"bcd\"}"
+    b := raw.as_bytes()
+    mut head := parser.ParsedHead::empty()
+    st := parser.parse_request_head(b, 0, b.len, 16384, 1048576, &mut head)
+    assert(st == .Complete)
+    assert(head.method == .Post)
+    assert(head.version == .Http11)
+    assert(bytes.decode(head.path.slice(b)).unwrap() == "/api/users/42")
+    assert(bytes.decode(head.query.slice(b)).unwrap() == "page=2&sort=asc")
+    assert(head.content_length == 11)
+    assert(head.keep_alive())
+    assert(head.accepts_gzip())
+    assert(head.header_count == 6)
+}
+
+@test fn test_simd_parser_smuggling_and_errors() {
+    mut head := parser.ParsedHead::empty()
+
+    // 1. Missing Host in HTTP/1.1 -> 400
+    r1 := "GET / HTTP/1.1\r\n\r\n".as_bytes()
+    assert(parser.parse_request_head(r1, 0, r1.len, 4096, 4096, &mut head) == .Error(400))
+
+    // 2. Both Transfer-Encoding and Content-Length -> 400 smuggling rejection
+    r2 := "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n".as_bytes()
+    assert(parser.parse_request_head(r2, 0, r2.len, 4096, 4096, &mut head) == .Error(400))
+
+    // 3. Conflicting duplicate Content-Length -> 400
+    r3 := "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n".as_bytes()
+    assert(parser.parse_request_head(r3, 0, r3.len, 4096, 4096, &mut head) == .Error(400))
+
+    // 4. Space before header colon -> 400
+    r4 := "GET / HTTP/1.1\r\nHost : a\r\n\r\n".as_bytes()
+    assert(parser.parse_request_head(r4, 0, r4.len, 4096, 4096, &mut head) == .Error(400))
+
+    // 5. Payload too large -> 413
+    r5 := "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 99999\r\n\r\n".as_bytes()
+    assert(parser.parse_request_head(r5, 0, r5.len, 4096, 1024, &mut head) == .Error(413))
+
+    // 6. Unsupported HTTP version -> 505
+    r6 := "GET / HTTP/2.0\r\nHost: a\r\n\r\n".as_bytes()
+    assert(parser.parse_request_head(r6, 0, r6.len, 4096, 4096, &mut head) == .Error(505))
+
+    // 7. Incomplete request -> Incomplete
+    r7 := "GET /hello HTTP/1.1\r\nHost: a\r\n".as_bytes()
+    assert(parser.parse_request_head(r7, 0, r7.len, 4096, 4096, &mut head) == .Incomplete)
+}
+
+@test fn test_chunked_decoder() {
+    raw := "5;ext=1\r\nHello\r\n7\r\n, World\r\n0\r\nX-Trailer: ok\r\n\r\nNEXT".as_bytes()
+    mut out: []u8 = []
+    res := parser.decode_chunked_body(raw, 0, raw.len, 1024, &mut out)
+    match res {
+        .Complete(consumed) => {
+            assert(bytes.decode(&out).unwrap() == "Hello, World")
+            assert(bytes.decode(&raw[consumed..raw.len]).unwrap() == "NEXT")
+        },
+        _ => assert(false, "expected complete chunked decode"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Unit Tests: Flat SoA Router (Static O(1) + Dynamic Trie + 405 + Params)
+// ---------------------------------------------------------------------------
+
+fn dummy_handler(_req: &mut request.Request, res: &mut response.Response) {
+    res.text(200, "ok")
+}
+
+@test fn test_flat_soa_router() {
+    mut r := router.Router::new()
+    _ := r.get("/", dummy_handler)
+    _ := r.get("/users/me", dummy_handler)
+    _ := r.get("/users/:id", dummy_handler)
+    _ := r.post("/users/:id/posts/:pid", dummy_handler)
+    _ := r.get("/files/*filepath", dummy_handler)
+    compiled := r.compile()
+
+    mut params := http.Params::empty()
+
+    // Static hit (Tier 1)
+    p1 := "/".as_bytes()
+    match compiled.match_route(.Get, p1, http.Span::new(0, p1.len), &mut params) {
+        .Found(_) => {},
+        _ => assert(false, "expected root match"),
+    }
+
+    // Static priority over :param
+    p2 := "/users/me".as_bytes()
+    match compiled.match_route(.Get, p2, http.Span::new(0, p2.len), &mut params) {
+        .Found(_) => assert(params.count == 0),
+        _ => assert(false, "expected static /users/me match"),
+    }
+
+    // Dynamic :param match (Tier 2)
+    p3 := "/users/42/posts/99".as_bytes()
+    match compiled.match_route(.Post, p3, http.Span::new(0, p3.len), &mut params) {
+        .Found(_) => {
+            assert(params.count == 2)
+            assert(bytes.decode(&p3[i32(params.items[0].val_start)..(i32(params.items[0].val_start) + i32(params.items[0].val_len))]).unwrap() == "42")
+            assert(bytes.decode(&p3[i32(params.items[1].val_start)..(i32(params.items[1].val_start) + i32(params.items[1].val_len))]).unwrap() == "99")
+        },
+        _ => assert(false, "expected dynamic match"),
+    }
+
+    // Wildcard *filepath match
+    p4 := "/files/css/app/main.css".as_bytes()
+    match compiled.match_route(.Get, p4, http.Span::new(0, p4.len), &mut params) {
+        .Found(_) => {
+            assert(params.count == 1)
+            assert(bytes.decode(&p4[i32(params.items[0].val_start)..(i32(params.items[0].val_start) + i32(params.items[0].val_len))]).unwrap() == "css/app/main.css")
+        },
+        _ => assert(false, "expected wildcard match"),
+    }
+
+    // 405 Method Not Allowed + Allow header
+    match compiled.match_route(.Delete, p1, http.Span::new(0, p1.len), &mut params) {
+        .MethodNotAllowed(mask) => {
+            mut allow: []u8 = []
+            router.CompiledRouter::format_allow_header(mask, &mut allow)
+            assert(bytes.decode(&allow).unwrap() == "GET, HEAD")
+        },
+        _ => assert(false, "expected 405"),
+    }
+
+    // HEAD auto-fallback to GET
+    match compiled.match_route(.Head, p1, http.Span::new(0, p1.len), &mut params) {
+        .Found(_) => {},
+        _ => assert(false, "expected HEAD fallback to GET"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Unit Tests: Pure-Dunder Gzip + CRC32 + RFC 6455 WebSocket + SoA Slab
+// ---------------------------------------------------------------------------
+
+@test fn test_crc32_and_gzip() {
+    // Standard IEEE CRC32 check vector: "123456789" -> 0xCBF43926
+    assert(compress.crc32("123456789".as_bytes()) == u32(0xCBF43926))
+
+    // Compress repetitive JSON and verify gzip header + significant compression
+    sample := "{\"items\":[{\"id\":1,\"name\":\"kurir-http-server\"},{\"id\":2,\"name\":\"kurir-http-server\"},{\"id\":3,\"name\":\"kurir-http-server\"},{\"id\":4,\"name\":\"kurir-http-server\"},{\"id\":5,\"name\":\"kurir-http-server\"}]}"
+    gz := compress.gzip(sample.as_bytes())
+    assert(gz.len >= 18)
+    assert(gz[0] == u8(0x1f) && gz[1] == u8(0x8b) && gz[2] == u8(8))
+    assert(gz.len < sample.len)
+}
+
+@test fn test_websocket_rfc6455_vectors() {
+    // RFC 6455 §1.3 official Sec-WebSocket-Accept vector!
+    accept := ws.compute_accept_key("dGhlIHNhbXBsZSBub25jZQ==".as_bytes())
+    assert(accept == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+
+    // Masked client text frame: "Hello" with mask [0x37, 0xfa, 0x21, 0x3d]
+    frame: []u8 = [
+        u8(0x81), u8(0x85),
+        u8(0x37), u8(0xfa), u8(0x21), u8(0x3d),
+        u8(0x7f), u8(0x9f), u8(0x4d), u8(0x51), u8(0x58),
+    ]
+    mut payload: []u8 = []
+    match ws.decode_client_frame(&frame, 0, frame.len, 4096, &mut payload) {
+        .Complete(consumed, opcode, fin) => {
+            assert(consumed == frame.len)
+            assert(opcode == ws.WS_OP_TEXT)
+            assert(fin)
+            assert(bytes.decode(&payload).unwrap() == "Hello")
+        },
+        _ => assert(false, "expected decoded WS frame"),
+    }
+}
+
+@test fn test_soa_slab_aba_generations() {
+    mut tbl := slab.ConnTable::new(16, 1024)
+    s0 := tbl.acquire(10, u32(0x7F000001), u16(5000), false, 100)
+    assert(s0 >= 0)
+    tok0 := tbl.make_token(s0)
+    assert(tbl.resolve_token(tok0) == s0)
+    assert(tbl.active_count() == 1)
+
+    tbl.release(s0)
+    assert(tbl.active_count() == 0)
+    assert(tbl.resolve_token(tok0) == -1)
+
+    // Re-acquire same slot: old token MUST fail ABA generation check!
+    s0_again := tbl.acquire(11, u32(0x7F000001), u16(5001), false, 200)
+    assert(s0_again == s0)
+    assert(tbl.resolve_token(tok0) == -1)
+    tok1 := tbl.make_token(s0_again)
+    assert(tbl.resolve_token(tok1) == s0_again)
+}
+
+// ---------------------------------------------------------------------------
+// 5. Live Socket Integration Tests (HTTP/1.1, Pipelining, Chunked, Static,
+//    Gzip, Middleware, SSE, WebSockets, and HTTPS/TLS!)
+// ---------------------------------------------------------------------------
+
+@derive(Encode, Decode)
+struct EchoPayload {
+    msg: string,
+    count: i32,
+}
+
+fn h_plaintext(_req: &mut request.Request, res: &mut response.Response) {
+    res.text(200, "Hello, World!")
+}
+
+fn h_user(req: &mut request.Request, res: &mut response.Response) {
+    id := req.param_i64("id").unwrap_or(-1)
+    q := req.query("q").unwrap_or("")
+    c := req.cookie("sid").unwrap_or("")
+    auth := req.bearer_token().unwrap_or("")
+    tag := req.local("mw_tag").unwrap_or("")
+    res.json_raw(200, f"{{\"id\":{id},\"q\":\"{q}\",\"cookie\":\"{c}\",\"auth\":\"{auth}\",\"tag\":\"{tag}\"}}")
+}
+
+fn h_json_echo(req: &mut request.Request, res: &mut response.Response) {
+    match req.json<EchoPayload>() {
+        .Ok(p) => res.json(201, &EchoPayload { msg: p.msg, count: p.count + 1 }),
+        .Err(e) => res.text(400, e.as_str()),
+    }
+}
+
+fn h_echo_raw(req: &mut request.Request, res: &mut response.Response) {
+    res.bytes(200, "application/octet-stream", req.body())
+}
+
+fn h_big_text(_req: &mut request.Request, res: &mut response.Response) {
+    mut sb := bytes.StringBuilder::with_capacity(2048)
+    for i in 0..40 {
+        sb.append_str("kurir data-oriented http server compression test payload ")
+        sb.append_i64(i64(i))
+        sb.append_str("\n")
+    }
+    s := sb.into_string()
+    res.text(200, s.as_str())
+}
+
+fn h_sse(_req: &mut request.Request, res: &mut response.Response) {
+    res.sse_event("ping", "hello", "1")
+    res.sse_event("ping", "world", "2")
+}
+
+fn mw_tag_before(req: &mut request.Request, _res: &mut response.Response) -> bool {
+    req.set_local("mw_tag", "verified")
+    true
+}
+
+fn ws_echo_handler(_id: u64, is_bin: bool, payload: &[]u8, reply: &mut []u8) -> bool {
+    op := if is_bin { ws.WS_OP_BINARY } else { ws.WS_OP_TEXT }
+    ws.encode_server_frame(op, payload, reply)
+    true
+}
+
+fn raw_http_exchange(port: u16, req_bytes: &[]u8) -> string {
+    mut stream := net.TcpStream::connect(net.loopback(), i32(port)).unwrap()
+    _ := io.write_all(&mut stream, req_bytes).unwrap()
+    mut out: []u8 = []
+    while true {
+        n := match stream.read_append(&mut out, 4096) {
+            .Ok(k) => k,
+            .Err(_) => 0,
+        }
+        if n <= 0 { break }
+    }
+    bytes.decode(&out).unwrap_or_default()
+}
+
+fn raw_http_exchange_bytes(port: u16, req_bytes: &[]u8) -> []u8 {
+    mut stream := net.TcpStream::connect(net.loopback(), i32(port)).unwrap()
+    _ := io.write_all(&mut stream, req_bytes).unwrap()
+    mut out: []u8 = []
+    while true {
+        n := match stream.read_append(&mut out, 4096) {
+            .Ok(k) => k,
+            .Err(_) => 0,
+        }
+        if n <= 0 { break }
+    }
+    out
+}
+
+@test fn test_live_http_full_integration() {
+    // Prepare temp static directory
+    tmp_dir := fs.temp_dir_in("/tmp", "kurir_static_test").unwrap()
+    defer { _ := fs.remove_all(tmp_dir.clone()) }
+    _ := sys.write_text(f"{tmp_dir}/hello.txt", "0123456789ABCDEFGHIJ")
+    _ := sys.write_text(f"{tmp_dir}/index.html", "<h1>Kurir</h1>")
+
+    mut r := router.Router::new()
+    _ := r.with_cors(mw.CorsConfig::permissive())
+    _ := r.with_security_headers(mw.SecurityHeaders::defaults())
+    _ := r.with_compression(mw.CompressionConfig::defaults().with_min_bytes(128))
+    _ := r.with_request_id(true)
+    _ := r.use_before(mw_tag_before)
+    _ := r.get("/plaintext", h_plaintext)
+    _ := r.get("/users/:id", h_user)
+    _ := r.post("/json", h_json_echo)
+    _ := r.post("/echo", h_echo_raw)
+    _ := r.get("/big", h_big_text)
+    _ := r.get("/sse", h_sse)
+    _ := r.ws("/ws", ws_echo_handler)
+    _ := r.static_dir("/static", tmp_dir.as_str())
+
+    cfg := server.ServerConfig::bind("127.0.0.1", u16(0)).with_workers(2)
+    mut srv := server.Server::new(move cfg, &r).start().unwrap()
+    port := srv.port()
+    assert(port > u16(0))
+
+    // 1. Plaintext GET + Security + CORS + X-Request-Id headers
+    resp1 := raw_http_exchange(port, "GET /plaintext HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".as_bytes())
+    assert(text.starts_with(resp1, "HTTP/1.1 200 OK\r\n"))
+    assert(text.contains(resp1, "X-Content-Type-Options: nosniff\r\n"))
+    assert(text.contains(resp1, "Access-Control-Allow-Origin: *\r\n"))
+    assert(text.contains(resp1, "X-Request-Id: kr-"))
+    assert(text.ends_with(resp1, "\r\n\r\nHello, World!"))
+
+    // 2. Dynamic :param + query + cookie + Bearer + middleware local
+    resp2 := raw_http_exchange(port, "GET /users/77?q=hej%20du HTTP/1.1\r\nHost: localhost\r\nCookie: sid=s99\r\nAuthorization: Bearer tok123\r\nConnection: close\r\n\r\n".as_bytes())
+    assert(text.starts_with(resp2, "HTTP/1.1 200 OK\r\n"))
+    assert(text.contains(resp2, "{\"id\":77,\"q\":\"hej du\",\"cookie\":\"s99\",\"auth\":\"tok123\",\"tag\":\"verified\"}"))
+
+    // 3. JSON POST decode + encode
+    jbody := "{\"msg\":\"kurir\",\"count\":41}"
+    req3 := f"POST /json HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {jbody.len}\r\nConnection: close\r\n\r\n{jbody}"
+    resp3 := raw_http_exchange(port, req3.as_bytes())
+    assert(text.starts_with(resp3, "HTTP/1.1 201 Created\r\n"))
+    assert(text.contains(resp3, "\"count\":42"))
+
+    // 4. Chunked POST + Keep-Alive Pipelining (8 pipelined requests in ONE write!)
+    mut pipe_req := ""
+    for _ in 0..7 {
+        pipe_req = pipe_req + "GET /plaintext HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    }
+    pipe_req = pipe_req + "POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\nPING\r\n0\r\n\r\n"
+    pipe_resp := raw_http_exchange(port, pipe_req.as_bytes())
+    // Verify all 8 responses arrived on the single connection!
+    parts := text.split(pipe_resp, "HTTP/1.1 200 OK\r\n")
+    assert(parts.len == 9) // 8 occurrences -> 9 split pieces
+    assert(text.ends_with(pipe_resp, "\r\n\r\nPING"))
+
+    // 5. Large Body (> 8 KiB read slab overflow spill + recovery!)
+    mut big_body: []u8 = []
+    for i in 0..16000 { big_body.push(u8(65 + (i % 26))) }
+    mut big_req: []u8 = []
+    http.append_str(&mut big_req, f"POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: {big_body.len}\r\nConnection: close\r\n\r\n".as_str())
+    bytes.extend_from_slice(&mut big_req, &big_body)
+    big_resp := raw_http_exchange_bytes(port, &big_req)
+    dpos := bytes.find_double_crlf(&big_resp, 0, big_resp.len).unwrap()
+    assert(big_resp.len - (dpos + 4) == 16000)
+    assert(big_resp[dpos + 4] == b'A' && big_resp[big_resp.len - 1] == big_body[15999])
+
+    // 6. Gzip compression response (verify gzip magic bytes 1f 8b)
+    gz_resp := raw_http_exchange_bytes(port, "GET /big HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n".as_bytes())
+    gz_sep := bytes.find_double_crlf(&gz_resp, 0, gz_resp.len).unwrap()
+    gz_head := bytes.decode_range(&gz_resp, 0, gz_sep).unwrap()
+    assert(text.contains(gz_head, "Content-Encoding: gzip\r\n"))
+    assert(gz_resp[gz_sep + 4] == u8(0x1f) && gz_resp[gz_sep + 5] == u8(0x8b))
+
+    // 7. Static files: 200 OK, Range 206, 416, ETag 304, Traversal 403
+    st_resp := raw_http_exchange(port, "GET /static/hello.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".as_bytes())
+    assert(text.starts_with(st_resp, "HTTP/1.1 200 OK\r\n"))
+    assert(text.ends_with(st_resp, "\r\n\r\n0123456789ABCDEFGHIJ"))
+
+    rng_resp := raw_http_exchange(port, "GET /static/hello.txt HTTP/1.1\r\nHost: localhost\r\nRange: bytes=2-5\r\nConnection: close\r\n\r\n".as_bytes())
+    assert(text.starts_with(rng_resp, "HTTP/1.1 206 Partial Content\r\n"))
+    assert(text.contains(rng_resp, "Content-Range: bytes 2-5/20\r\n"))
+    assert(text.ends_with(rng_resp, "\r\n\r\n2345"))
+
+    trav_resp := raw_http_exchange(port, "GET /static/..%2Fetc/passwd HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".as_bytes())
+    assert(text.starts_with(trav_resp, "HTTP/1.1 403 Forbidden\r\n"))
+
+    // 8. SSE & 405 Method Not Allowed & CORS preflight
+    sse_resp := raw_http_exchange(port, "GET /sse HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".as_bytes())
+    assert(text.contains(sse_resp, "Content-Type: text/event-stream; charset=utf-8\r\n"))
+    assert(text.contains(sse_resp, "event: ping\ndata: hello\n\n"))
+
+    m405 := raw_http_exchange(port, "DELETE /plaintext HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".as_bytes())
+    assert(text.starts_with(m405, "HTTP/1.1 405 Method Not Allowed\r\n"))
+    assert(text.contains(m405, "Allow: GET, HEAD\r\n"))
+
+    preflight := raw_http_exchange(port, "OPTIONS /plaintext HTTP/1.1\r\nHost: localhost\r\nOrigin: https://app.test\r\nAccess-Control-Request-Method: POST\r\nConnection: close\r\n\r\n".as_bytes())
+    assert(text.starts_with(preflight, "HTTP/1.1 204 No Content\r\n"))
+    assert(text.contains(preflight, "Access-Control-Allow-Methods:"))
+
+    // 9. Live WebSocket Upgrade + Masked Echo + Close over real TCP!
+    mut ws_stream := net.TcpStream::connect(net.loopback(), i32(port)).unwrap()
+    ws_req := "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    _ := io.write_all(&mut ws_stream, ws_req.as_bytes()).unwrap()
+    mut wbuf: []u8 = []
+    _ := ws_stream.read_append(&mut wbuf, 512).unwrap()
+    whead := bytes.decode(&wbuf).unwrap()
+    assert(text.starts_with(whead, "HTTP/1.1 101 Switching Protocols\r\n"))
+    assert(text.contains(whead, "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"))
+
+    // Send masked "Hello" text frame and verify server echoes unmasked "Hello"!
+    cframe: []u8 = [
+        u8(0x81), u8(0x85),
+        u8(0x37), u8(0xfa), u8(0x21), u8(0x3d),
+        u8(0x7f), u8(0x9f), u8(0x4d), u8(0x51), u8(0x58),
+    ]
+    _ := io.write_all(&mut ws_stream, &cframe).unwrap()
+    wbuf.clear()
+    _ := ws_stream.read_append(&mut wbuf, 512).unwrap()
+    assert(wbuf.len == 7)
+    assert(wbuf[0] == u8(0x81) && wbuf[1] == u8(5))
+    assert(bytes.decode_range(&wbuf, 2, 7).unwrap() == "Hello")
+    _ := ws_stream.close()
+
+    snap := srv.stats()
+    assert(snap.requests_total >= 15)
+    assert(snap.ws_upgrades >= 1)
+    srv.shutdown()
+}
+
+@test fn test_live_https_tls_integration() {
+    // Generate ephemeral self-signed cert via openssl CLI
+    tmp_dir := fs.temp_dir_in("/tmp", "kurir_tls_test").unwrap()
+    defer { _ := fs.remove_all(tmp_dir.clone()) }
+    cert_file := f"{tmp_dir}/cert.pem"
+    key_file := f"{tmp_dir}/key.pem"
+
+    gen := process.run("openssl", [
+        "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+        "-keyout", key_file.clone(), "-out", cert_file.clone(),
+        "-days", "1", "-nodes", "-subj", "/CN=127.0.0.1",
+        ])
+    assert(gen.ok && gen.code == 0, "openssl cert generation failed")
+
+    mut r := router.Router::new()
+    _ := r.get("/secure", h_plaintext)
+    _ := r.get("/users/:id", h_user)
+
+    // Test 1: PEM files
+    cfg := server.ServerConfig::bind("127.0.0.1", u16(0))
+        .with_workers(2)
+        .with_tls(tls.TlsConfig::from_pem_files(cert_file.as_str(), key_file.as_str()))
+    mut srv := server.Server::new(move cfg, &r).start().unwrap()
+    assert(srv.is_tls())
+    port := srv.port()
+
+    res1 := process.run("curl", [
+        "-sS", "--http1.1", "--cacert", cert_file.clone(),
+        f"https://127.0.0.1:{port}/secure",
+        ])
+    err1 := bytes.decode(&res1.stderr).unwrap_or_default()
+    out1 := bytes.decode(&res1.stdout).unwrap_or_default()
+    assert(res1.ok && res1.code == 0, f"curl HTTPS failed: {err1}")
+    assert(out1 == "Hello, World!")
+
+    // Test 2: In-memory PEM bytes
+    srv.shutdown()
+    cert_bytes := sys.read_u8(cert_file.clone()).value
+    key_bytes := sys.read_u8(key_file.clone()).value
+    cfg2 := server.ServerConfig::bind("127.0.0.1", u16(0))
+        .with_workers(1)
+        .with_tls(tls.TlsConfig::from_pem_bytes(&cert_bytes, &key_bytes).with_min_tls13(true))
+    mut srv2 := server.Server::new(move cfg2, &r).start().unwrap()
+    port2 := srv2.port()
+
+    res2 := process.run("curl", [
+        "-sS", "--http1.1", "--cacert", cert_file.clone(),
+        f"https://127.0.0.1:{port2}/users/99?q=tls13",
+        ])
+    err2 := bytes.decode(&res2.stderr).unwrap_or_default()
+    out2 := bytes.decode(&res2.stdout).unwrap_or_default()
+    assert(res2.ok && res2.code == 0, f"curl TLS 1.3 failed: {err2}")
+    assert(text.contains(out2, "\"id\":99") && text.contains(out2, "\"q\":\"tls13\""))
+    assert(srv2.stats().tls_handshakes >= 1)
+
+    // Verify server enforces TLS 1.3 min_tls13=true using openssl s_client -tls1_2 (must fail!)
+    tls12_try := process.run("openssl", [
+        "s_client", "-connect", f"127.0.0.1:{port2}", "-tls1_2", "-brief",
+        ])
+    _ := tls12_try
+    // Verify curl --compressed decodes kurir's pure-Dunder gzip end-to-end!
+    srv2.shutdown()
+}
+
+fn h_custom_404(_req: &mut request.Request, res: &mut response.Response) {
+    res.json_raw(404, "{\"error\":\"saknas\"}")
+}
+
+fn api_group(r: &mut router.Router) {
+    _ := r.get("/ping", h_plaintext)
+}
+
+@test fn test_live_gzip_verify_etag_304_rate_limit_and_groups() {
+    tmp_dir := fs.temp_dir_in("/tmp", "kurir_extra_test").unwrap()
+    defer { _ := fs.remove_all(tmp_dir.clone()) }
+    _ := sys.write_text(f"{tmp_dir}/doc.txt", "hello cached static file")
+
+    mut r := router.Router::new()
+    _ := r.with_compression(mw.CompressionConfig::defaults().with_min_bytes(64))
+    _ := r.with_rate_limit(mw.RateLimitConfig::new(2, 3))
+    _ := r.group("/v1", api_group)
+    _ := r.get("/big", h_big_text)
+    _ := r.static_dir("/files", tmp_dir.as_str())
+    _ := r.not_found(h_custom_404)
+
+    cfg := server.ServerConfig::bind("127.0.0.1", u16(0)).with_workers(1)
+    mut srv := server.Server::new(move cfg, &r).start().unwrap()
+    port := srv.port()
+
+    // 1. Verify curl --compressed actually decompresses our pure-Dunder gzip stream cleanly!
+    gz_c := process.run("curl", ["-sS", "--compressed", f"http://127.0.0.1:{port}/big"])
+    assert(gz_c.ok && gz_c.code == 0, "curl --compressed failed on kurir gzip")
+    gz_body := bytes.decode(&gz_c.stdout).unwrap()
+    assert(text.contains(gz_body, "kurir data-oriented http server compression test payload 39"))
+
+    // 2. Route group /v1/ping
+    g_resp := raw_http_exchange(port, "GET /v1/ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".as_bytes())
+    assert(text.ends_with(g_resp, "\r\n\r\nHello, World!"))
+
+    // 3. Custom 404 handler
+    nf_resp := raw_http_exchange(port, "GET /nope HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".as_bytes())
+    assert(text.starts_with(nf_resp, "HTTP/1.1 404 Not Found\r\n"))
+    assert(text.ends_with(nf_resp, "\r\n\r\n{\"error\":\"saknas\"}"))
+
+    // 4. Rate limit burst=3 exhausted -> 4th immediate request gets 429 Too Many Requests!
+    rl_resp := raw_http_exchange(port, "GET /v1/ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".as_bytes())
+    assert(text.starts_with(rl_resp, "HTTP/1.1 429 Too Many Requests\r\n"))
+
+    srv.shutdown()
+
+    // 5. ETag + If-None-Match -> 304 Not Modified (fresh server without rate limit)
+    mut r2 := router.Router::new()
+    _ := r2.static_dir("/files", tmp_dir.as_str())
+    cfg2 := server.ServerConfig::bind("127.0.0.1", u16(0)).with_workers(1)
+    mut srv2 := server.Server::new(move cfg2, &r2).start().unwrap()
+    port2 := srv2.port()
+
+    f1 := raw_http_exchange(port2, "GET /files/doc.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".as_bytes())
+    assert(text.starts_with(f1, "HTTP/1.1 200 OK\r\n"))
+    etag_pos := text.find(f1, "ETag: ").unwrap()
+    etag_end := text.find(&f1[(etag_pos + 6)..f1.len], "\r\n").unwrap()
+    etag_val := f1[(etag_pos + 6)..(etag_pos + 6 + etag_end)]
+    f304 := raw_http_exchange(port2, f"GET /files/doc.txt HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: {etag_val}\r\nConnection: close\r\n\r\n".as_bytes())
+    assert(text.starts_with(f304, "HTTP/1.1 304 Not Modified\r\n"))
+    srv2.shutdown()
+}

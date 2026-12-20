@@ -1,0 +1,660 @@
+// kurir.parser — SIMD-accelerated (ARM64 NEON / x86-64 SSE) zero-allocation
+// HTTP/1.1 request head parser and incremental RFC 9112 chunked body decoder.
+capability unsafe
+
+import std.bytes as bytes
+import std.simd as simd
+import .http.{
+    HeaderSpan, HttpVersion, Method, Span,
+    ascii_lower, contains_ascii_ci, eq_bytes_lower_target, parse_u64_ascii,
+}
+
+pub const MAX_HEADERS: i32 = 64
+
+pub const FLAG_KEEP_ALIVE: u32 = u32(1)
+pub const FLAG_CONN_CLOSE: u32 = u32(2)
+pub const FLAG_CONN_KEEP_ALIVE: u32 = u32(4)
+pub const FLAG_HAS_HOST: u32 = u32(8)
+pub const FLAG_HAS_CL: u32 = u32(16)
+pub const FLAG_HAS_TE: u32 = u32(32)
+pub const FLAG_CHUNKED: u32 = u32(64)
+pub const FLAG_EXPECT_CONTINUE: u32 = u32(128)
+pub const FLAG_ACCEPT_GZIP: u32 = u32(256)
+pub const FLAG_UPGRADE_WS: u32 = u32(512)
+pub const FLAG_CONN_UPGRADE: u32 = u32(1024)
+
+// RFC 9110 §5.6.2 token character lookup table (1 = valid tchar, 0 = invalid).
+const TCHAR_LUT: [u8; 256] = [
+    // 0x00..0x1F (control chars)
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    // 0x20..0x2F: SP ! " # $ % & ' ( ) * + , - . /
+    0, 1, 0, 1, 1, 1, 1, 1, 0, 0, 1, 1, 0, 1, 1, 0,
+    // 0x30..0x3F: 0-9 : ; < = > ?
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0,
+    // 0x40..0x4F: @ A-O
+    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    // 0x50..0x5F: P-Z [ \ ] ^ _
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 1, 1,
+    // 0x60..0x6F: ` a-o
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    // 0x70..0x7F: p-z { | } ~ DEL
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 0, 1, 0,
+    // 0x80..0xFF (non-ASCII)
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+@derive(Eq)
+pub enum ParseStatus {
+    Complete,
+    Incomplete,
+    Error(i32),
+}
+
+// Flat stack-resident parsed HTTP/1.1 request head (all Copy, zero heap allocs).
+pub struct ParsedHead {
+    method: Method,
+    version: HttpVersion,
+    target: Span,
+    path: Span,
+    query: Span,
+    header_count: i32,
+    headers: [HeaderSpan; 64],
+    head_len: i32,
+    content_length: i64,
+    flags: u32,
+    host_idx: i16,
+    ct_idx: i16,
+    cookie_idx: i16,
+    ws_key_idx: i16,
+    auth_idx: i16,
+}
+
+impl ParsedHead {
+    @inline(always)
+    @no_alloc
+    pub fn empty() -> Self {
+        Self {
+            method: .Get,
+            version: .Http11,
+            target: Span::empty(),
+            path: Span::empty(),
+            query: Span::empty(),
+            header_count: 0,
+            headers: [HeaderSpan::empty(); 64],
+            head_len: 0,
+            content_length: -1,
+            flags: u32(0),
+            host_idx: i16(-1),
+            ct_idx: i16(-1),
+            cookie_idx: i16(-1),
+            ws_key_idx: i16(-1),
+            auth_idx: i16(-1),
+        }
+    }
+
+    @inline(always)
+    @no_alloc
+    pub fn reset(&mut self) {
+        self.method = .Get
+        self.version = .Http11
+        self.target = Span::empty()
+        self.path = Span::empty()
+        self.query = Span::empty()
+        self.header_count = 0
+        self.head_len = 0
+        self.content_length = -1
+        self.flags = u32(0)
+        self.host_idx = i16(-1)
+        self.ct_idx = i16(-1)
+        self.cookie_idx = i16(-1)
+        self.ws_key_idx = i16(-1)
+        self.auth_idx = i16(-1)
+    }
+
+    @inline(always)
+    @no_alloc
+    pub fn keep_alive(&self) -> bool { self.flags.bit_and(FLAG_KEEP_ALIVE) != u32(0) }
+
+    @inline(always)
+    @no_alloc
+    pub fn is_chunked(&self) -> bool { self.flags.bit_and(FLAG_CHUNKED) != u32(0) }
+
+    @inline(always)
+    @no_alloc
+    pub fn expect_continue(&self) -> bool { self.flags.bit_and(FLAG_EXPECT_CONTINUE) != u32(0) }
+
+    @inline(always)
+    @no_alloc
+    pub fn accepts_gzip(&self) -> bool { self.flags.bit_and(FLAG_ACCEPT_GZIP) != u32(0) }
+
+    @inline(always)
+    @no_alloc
+    pub fn is_ws_upgrade(&self) -> bool {
+        self.flags.bit_and(FLAG_UPGRADE_WS) != u32(0) &&
+            self.flags.bit_and(FLAG_CONN_UPGRADE) != u32(0) &&
+            self.ws_key_idx >= i16(0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SIMD byte & line scanners (16 bytes/iter on ARM64 NEON & x86-64 SSE)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+unsafe fn find_byte_simd(base: *const u8, start: i32, end: i32, needle: u8) -> i32 {
+    mut i := start
+    v_needle := simd.U8x16::splat(needle)
+    while i + 16 <= end {
+        v := simd.U8x16::load_unaligned(base.add(usize(i)))
+        m := v.eq(v_needle)
+        if m.any_nonzero() {
+            bits := m.movemask()
+            return i + i32(bits.trailing_zeros())
+        }
+        i += 16
+    }
+    while i < end {
+        if base.add(usize(i)).read() == needle { return i }
+        i += 1
+    }
+    -1
+}
+
+// Finds the next CR (0x0D) or LF (0x0A) using 16-byte SIMD.
+// Returns index of CR/LF, or -1 if not found before `end`.
+@inline(always)
+unsafe fn find_eol_simd(base: *const u8, start: i32, end: i32) -> i32 {
+    mut i := start
+    v_cr := simd.U8x16::splat(u8(13))
+    v_lf := simd.U8x16::splat(u8(10))
+    while i + 16 <= end {
+        v := simd.U8x16::load_unaligned(base.add(usize(i)))
+        m := v.eq(v_cr).bit_or(v.eq(v_lf))
+        if m.any_nonzero() {
+            bits := m.movemask()
+            return i + i32(bits.trailing_zeros())
+        }
+        i += 16
+    }
+    while i < end {
+        b := base.add(usize(i)).read()
+        if b == u8(13) || b == u8(10) { return i }
+        i += 1
+    }
+    -1
+}
+
+// ---------------------------------------------------------------------------
+// Fast HTTP method decoding (single 4-byte load for common methods)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+@no_alloc
+unsafe fn parse_method_fast(base: *const u8, pos: i32, end: i32, out_next: &mut i32) -> Option<Method> {
+    rem := end - pos
+    if rem < 4 { return .None }
+    w4 := base.add(usize(pos)).cast<u32>().read_unaligned()
+    // Little-endian 4-byte prefixes:
+    // "GET " = 0x20544547
+    if w4 == u32(0x20544547) {
+        out_next = pos + 4
+        return .Some(.Get)
+    }
+    // "POST" = 0x54534F50
+    if w4 == u32(0x54534F50) {
+        if rem >= 5 && base.add(usize(pos + 4)).read() == b' ' {
+            out_next = pos + 5
+            return .Some(.Post)
+        }
+        return .None
+    }
+    // "PUT " = 0x20545550
+    if w4 == u32(0x20545550) {
+        out_next = pos + 4
+        return .Some(.Put)
+    }
+    // "HEAD" = 0x44414548
+    if w4 == u32(0x44414548) {
+        if rem >= 5 && base.add(usize(pos + 4)).read() == b' ' {
+            out_next = pos + 5
+            return .Some(.Head)
+        }
+        return .None
+    }
+    // "DELE" = 0x454C4544 ("DELETE ")
+    if w4 == u32(0x454C4544) {
+        if rem >= 7 && base.add(usize(pos + 4)).read() == b'T' &&
+            base.add(usize(pos + 5)).read() == b'E' && base.add(usize(pos + 6)).read() == b' ' {
+            out_next = pos + 7
+            return .Some(.Delete)
+        }
+        return .None
+    }
+    // "PATC" = 0x43544150 ("PATCH ")
+    if w4 == u32(0x43544150) {
+        if rem >= 6 && base.add(usize(pos + 4)).read() == b'H' && base.add(usize(pos + 5)).read() == b' ' {
+            out_next = pos + 6
+            return .Some(.Patch)
+        }
+        return .None
+    }
+    // "OPTI" = 0x4954504F ("OPTIONS ")
+    if w4 == u32(0x4954504F) {
+        if rem >= 8 && base.add(usize(pos + 4)).read() == b'O' &&
+            base.add(usize(pos + 5)).read() == b'N' && base.add(usize(pos + 6)).read() == b'S' &&
+            base.add(usize(pos + 7)).read() == b' ' {
+            out_next = pos + 8
+            return .Some(.Options)
+        }
+        return .None
+    }
+    // "TRAC" = 0x43415254 ("TRACE ")
+    if w4 == u32(0x43415254) {
+        if rem >= 6 && base.add(usize(pos + 4)).read() == b'E' && base.add(usize(pos + 5)).read() == b' ' {
+            out_next = pos + 6
+            return .Some(.Trace)
+        }
+        return .None
+    }
+    // "CONN" = 0x4E4E4F43 ("CONNECT ")
+    if w4 == u32(0x4E4E4F43) {
+        if rem >= 8 && base.add(usize(pos + 4)).read() == b'E' &&
+            base.add(usize(pos + 5)).read() == b'C' && base.add(usize(pos + 6)).read() == b'T' &&
+            base.add(usize(pos + 7)).read() == b' ' {
+            out_next = pos + 8
+            return .Some(.Connect)
+        }
+        return .None
+    }
+    // Fallback for custom RFC 9110 extension method tokens (up to 24 bytes)
+    mut i := pos
+    lim := if end - pos > 24 { pos + 24 } else { end }
+    while i < lim {
+        b := base.add(usize(i)).read()
+        if b == b' ' {
+            if i == pos { return .None }
+            out_next = i + 1
+            return .Some(.Other)
+        }
+        if TCHAR_LUT[i32(b)] == u8(0) { return .None }
+        i += 1
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Single-pass zero-alloc HTTP/1.1 request head parser
+// ---------------------------------------------------------------------------
+
+pub fn parse_request_head(
+    buf: &[]u8,
+    offset: i32,
+    avail_end: i32,
+    max_head_bytes: i32,
+    max_body_bytes: i64,
+    out: &mut ParsedHead,
+) -> ParseStatus {
+    out.reset()
+    if avail_end <= offset { return .Incomplete }
+    if offset < 0 || avail_end > buf.len { return .Error(400) }
+
+    rem_total := avail_end - offset
+    head_limit := if rem_total > max_head_bytes { offset + max_head_bytes } else { avail_end }
+
+    unsafe {
+        base := addr_of(&buf[0])
+
+        // 1. Find end of request line
+        eol := find_eol_simd(base, offset, head_limit)
+        if eol < 0 {
+            if rem_total >= max_head_bytes { return .Error(414) }
+            return .Incomplete
+        }
+        if base.add(usize(eol)).read() != u8(13) {
+            return .Error(400) // Reject bare LF on request line
+        }
+        if eol + 1 >= avail_end { return .Incomplete }
+        if base.add(usize(eol + 1)).read() != u8(10) {
+            return .Error(400) // Bare CR
+        }
+
+        // Minimum request line: "GET / HTTP/1.1" (14 bytes)
+        line_len := eol - offset
+        if line_len < 14 { return .Error(400) }
+
+        // 2. Method
+        mut pos := offset
+        method := match parse_method_fast(base, pos, eol, &mut pos) {
+            .Some(m) => m,
+            .None => { return .Error(400) },
+        }
+        out.method = method
+
+        // 3. Target + HTTP version
+        // Version MUST be the last 8 bytes before CRLF preceded by a single SP (" HTTP/1.1")
+        ver_start := eol - 8
+        if ver_start <= pos { return .Error(400) }
+        if base.add(usize(ver_start - 1)).read() != b' ' { return .Error(400) }
+
+        v64 := base.add(usize(ver_start)).cast<u64>().read_unaligned()
+        // "HTTP/1.1" LE = 0x312E312F50545448
+        // "HTTP/1.0" LE = 0x302E312F50545448
+        if v64 == u64(0x312E312F50545448) {
+            out.version = .Http11
+        } else if v64 == u64(0x302E312F50545448) {
+            out.version = .Http10
+        } else {
+            // Check if it starts with "HTTP/" (0x2F50545448 -> 5 bytes) for 505 vs 400
+            if base.add(usize(ver_start)).cast<u32>().read_unaligned() == u32(0x50545448) &&
+                base.add(usize(ver_start + 4)).read() == b'/' {
+                return .Error(505)
+            }
+            return .Error(400)
+        }
+
+        target_start := pos
+        target_end := ver_start - 1
+        target_len := target_end - target_start
+        if target_len <= 0 { return .Error(400) }
+
+        // Scan target for illegal spaces/control chars and split path?query
+        mut qpos := -1
+        mut ti := target_start
+        while ti < target_end {
+            b := base.add(usize(ti)).read()
+            if b <= u8(32) || b == u8(127) { return .Error(400) }
+            if b == b'?' && qpos < 0 { qpos = ti }
+            ti += 1
+        }
+        out.target = Span::new(target_start, target_len)
+        if qpos >= 0 {
+            out.path = Span::new(target_start, qpos - target_start)
+            out.query = Span::new(qpos + 1, target_end - (qpos + 1))
+        } else {
+            out.path = Span::new(target_start, target_len)
+            out.query = Span::empty()
+        }
+
+        // 4. Headers loop
+        mut cur := eol + 2
+        while true {
+            if cur >= avail_end {
+                if avail_end - offset >= max_head_bytes { return .Error(431) }
+                return .Incomplete
+            }
+            b0 := base.add(usize(cur)).read()
+            if b0 == u8(13) {
+                if cur + 1 >= avail_end { return .Incomplete }
+                if base.add(usize(cur + 1)).read() != u8(10) { return .Error(400) }
+                // End of headers!
+                out.head_len = (cur + 2) - offset
+                break
+            }
+            if b0 == u8(10) { return .Error(400) }
+
+            h_eol := find_eol_simd(base, cur, head_limit)
+            if h_eol < 0 {
+                if rem_total >= max_head_bytes { return .Error(431) }
+                return .Incomplete
+            }
+            if base.add(usize(h_eol)).read() != u8(13) { return .Error(400) }
+            if h_eol + 1 >= avail_end { return .Incomplete }
+            if base.add(usize(h_eol + 1)).read() != u8(10) { return .Error(400) }
+
+            colon := find_byte_simd(base, cur, h_eol, b':')
+            if colon <= cur { return .Error(400) }
+
+            // Strict RFC 9110 header-name token check (rejects whitespace before ':' too!)
+            mut ni := cur
+            while ni < colon {
+                if TCHAR_LUT[i32(base.add(usize(ni)).read())] == u8(0) {
+                    return .Error(400)
+                }
+                ni += 1
+            }
+
+            // Trim OWS around value and reject NUL/CTL in value
+            mut vstart := colon + 1
+            while vstart < h_eol {
+                vb := base.add(usize(vstart)).read()
+                if vb != b' ' && vb != b'\t' { break }
+                vstart += 1
+            }
+            mut vend := h_eol
+            while vend > vstart {
+                vb := base.add(usize(vend - 1)).read()
+                if vb != b' ' && vb != b'\t' { break }
+                vend -= 1
+            }
+            mut vi := vstart
+            while vi < vend {
+                vb := base.add(usize(vi)).read()
+                if (vb < u8(32) && vb != b'\t') || vb == u8(127) { return .Error(400) }
+                vi += 1
+            }
+
+            hidx := out.header_count
+            if hidx >= MAX_HEADERS { return .Error(431) }
+            nlen := colon - cur
+            vlen := vend - vstart
+            out.headers[hidx] = HeaderSpan {
+                name: Span::new(cur, nlen),
+                value: Span::new(vstart, vlen),
+            }
+            out.header_count = hidx + 1
+
+            // Fast inline classification by (name_len, first_byte_lower)
+            c0 := ascii_lower(b0)
+            if nlen == 4 && c0 == b'h' {
+                // Single 4-byte ASCII-lowercase check for "host" (0x74736f68)
+                if base.add(usize(cur)).cast<u32>().read_unaligned().bit_or(u32(0x20202020)) == u32(0x74736f68) {
+                    if out.flags.bit_and(FLAG_HAS_HOST) != u32(0) { return .Error(400) }
+                    if vlen == 0 { return .Error(400) }
+                    out.flags = out.flags.bit_or(FLAG_HAS_HOST)
+                    out.host_idx = i16(hidx)
+                }
+            } else if nlen == 6 && c0 == b'c' {
+                if eq_bytes_lower_target(buf, cur, 6, "cookie") {
+                    if out.cookie_idx < i16(0) { out.cookie_idx = i16(hidx) }
+                }
+            } else if nlen == 6 && c0 == b'e' {
+                if eq_bytes_lower_target(buf, cur, 6, "expect") {
+                    if eq_bytes_lower_target(buf, vstart, vlen, "100-continue") {
+                        out.flags = out.flags.bit_or(FLAG_EXPECT_CONTINUE)
+                    } else {
+                        return .Error(417)
+                    }
+                }
+            } else if nlen == 7 && c0 == b'u' {
+                if eq_bytes_lower_target(buf, cur, 7, "upgrade") {
+                    if contains_ascii_ci(buf, vstart, vlen, "websocket") {
+                        out.flags = out.flags.bit_or(FLAG_UPGRADE_WS)
+                    }
+                }
+            } else if nlen == 10 && c0 == b'c' {
+                if eq_bytes_lower_target(buf, cur, 10, "connection") {
+                    if contains_ascii_ci(buf, vstart, vlen, "close") {
+                        out.flags = out.flags.bit_or(FLAG_CONN_CLOSE)
+                    }
+                    if contains_ascii_ci(buf, vstart, vlen, "keep-alive") {
+                        out.flags = out.flags.bit_or(FLAG_CONN_KEEP_ALIVE)
+                    }
+                    if contains_ascii_ci(buf, vstart, vlen, "upgrade") {
+                        out.flags = out.flags.bit_or(FLAG_CONN_UPGRADE)
+                    }
+                }
+            } else if nlen == 12 && c0 == b'c' {
+                if eq_bytes_lower_target(buf, cur, 12, "content-type") {
+                    if out.ct_idx < i16(0) { out.ct_idx = i16(hidx) }
+                }
+            } else if nlen == 13 && c0 == b'a' {
+                if eq_bytes_lower_target(buf, cur, 13, "authorization") {
+                    if out.auth_idx < i16(0) { out.auth_idx = i16(hidx) }
+                }
+            } else if nlen == 14 && c0 == b'c' {
+                if eq_bytes_lower_target(buf, cur, 14, "content-length") {
+                    parsed_cl := match parse_u64_ascii(buf, vstart, vlen) {
+                        .Some(v) => v,
+                        .None => { return .Error(400) },
+                    }
+                    if parsed_cl > u64(9223372036854775807) { return .Error(413) }
+                    cl_i64 := i64(parsed_cl)
+                    if out.flags.bit_and(FLAG_HAS_CL) != u32(0) {
+                        if out.content_length != cl_i64 { return .Error(400) }
+                    } else {
+                        out.flags = out.flags.bit_or(FLAG_HAS_CL)
+                        out.content_length = cl_i64
+                    }
+                    if max_body_bytes >= 0 && cl_i64 > max_body_bytes {
+                        return .Error(413)
+                    }
+                }
+            } else if nlen == 15 && c0 == b'a' {
+                if eq_bytes_lower_target(buf, cur, 15, "accept-encoding") {
+                    if contains_ascii_ci(buf, vstart, vlen, "gzip") {
+                        out.flags = out.flags.bit_or(FLAG_ACCEPT_GZIP)
+                    }
+                }
+            } else if nlen == 17 && c0 == b't' {
+                if eq_bytes_lower_target(buf, cur, 17, "transfer-encoding") {
+                    out.flags = out.flags.bit_or(FLAG_HAS_TE)
+                    if eq_bytes_lower_target(buf, vstart, vlen, "chunked") {
+                        out.flags = out.flags.bit_or(FLAG_CHUNKED)
+                    } else {
+                        return .Error(501)
+                    }
+                }
+            } else if nlen == 17 && c0 == b's' {
+                if eq_bytes_lower_target(buf, cur, 17, "sec-websocket-key") {
+                    out.ws_key_idx = i16(hidx)
+                }
+            }
+
+            cur = h_eol + 2
+        }
+    }
+
+    // 5. Post-header RFC 9112 compliance & smuggling guards
+    has_cl := out.flags.bit_and(FLAG_HAS_CL) != u32(0)
+    has_te := out.flags.bit_and(FLAG_HAS_TE) != u32(0)
+    if has_cl && has_te { return .Error(400) }
+    if out.version == .Http11 && out.flags.bit_and(FLAG_HAS_HOST) == u32(0) {
+        return .Error(400)
+    }
+
+    // Determine effective keep-alive
+    conn_close := out.flags.bit_and(FLAG_CONN_CLOSE) != u32(0)
+    conn_ka := out.flags.bit_and(FLAG_CONN_KEEP_ALIVE) != u32(0)
+    if out.version == .Http11 {
+        if !conn_close { out.flags = out.flags.bit_or(FLAG_KEEP_ALIVE) }
+    } else {
+        if conn_ka && !conn_close { out.flags = out.flags.bit_or(FLAG_KEEP_ALIVE) }
+    }
+
+    .Complete
+}
+
+// ---------------------------------------------------------------------------
+// RFC 9112 Chunked Transfer-Encoding decoder
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub enum ChunkResult {
+    Complete(i32), // total raw bytes consumed from `start`
+    Incomplete,
+    Error(i32), // HTTP status code (400 or 413)
+}
+
+@inline(always)
+@no_alloc
+fn hex_val(b: u8) -> i32 {
+    if b >= b'0' && b <= b'9' { return i32(b - b'0') }
+    if b >= b'a' && b <= b'f' { return i32(b - b'a') + 10 }
+    if b >= b'A' && b <= b'F' { return i32(b - b'A') + 10 }
+    -1
+}
+
+// Decodes a complete chunked body starting at `buf[start..end]` into `decoded_out`.
+// Returns Complete(consumed_bytes), Incomplete, or Error(status).
+pub fn decode_chunked_body(
+    buf: &[]u8,
+    start: i32,
+    end: i32,
+    max_body_bytes: i64,
+    decoded_out: &mut []u8,
+) -> ChunkResult {
+    decoded_out.clear()
+    mut pos := start
+    mut total_decoded: i64 = 0
+
+    unsafe {
+        base := addr_of(&buf[0])
+        while true {
+            if pos >= end { return .Incomplete }
+            eol := find_eol_simd(base, pos, end)
+            if eol < 0 { return .Incomplete }
+            if base.add(usize(eol)).read() != u8(13) { return .Error(400) }
+            if eol + 1 >= end { return .Incomplete }
+            if base.add(usize(eol + 1)).read() != u8(10) { return .Error(400) }
+
+            // Parse hex chunk-size (ignore optional `;ext`)
+            mut chunk_size: i64 = 0
+            mut digits := 0
+            mut p := pos
+            while p < eol {
+                b := base.add(usize(p)).read()
+                if b == b';' || b == b' ' || b == b'\t' { break }
+                hv := hex_val(b)
+                if hv < 0 { return .Error(400) }
+                if chunk_size > 115292150460684697 { return .Error(413) }
+                chunk_size = chunk_size * 16 + i64(hv)
+                digits += 1
+                p += 1
+            }
+            if digits == 0 { return .Error(400) }
+            pos = eol + 2
+
+            if chunk_size == 0 {
+                // Skip optional trailer lines until empty CRLF
+                while true {
+                    if pos + 2 > end { return .Incomplete }
+                    if base.add(usize(pos)).read() == u8(13) && base.add(usize(pos + 1)).read() == u8(10) {
+                        return .Complete((pos + 2) - start)
+                    }
+                    t_eol := find_eol_simd(base, pos, end)
+                    if t_eol < 0 { return .Incomplete }
+                    if base.add(usize(t_eol)).read() != u8(13) { return .Error(400) }
+                    if t_eol + 1 >= end { return .Incomplete }
+                    if base.add(usize(t_eol + 1)).read() != u8(10) { return .Error(400) }
+                    pos = t_eol + 2
+                }
+            }
+
+            if max_body_bytes >= 0 && total_decoded + chunk_size > max_body_bytes {
+                return .Error(413)
+            }
+            if chunk_size > i64(end - pos) - 2 {
+                return .Incomplete
+            }
+            c_i32 := i32(chunk_size)
+            // Verify trailing CRLF after chunk payload
+            if base.add(usize(pos + c_i32)).read() != u8(13) ||
+                base.add(usize(pos + c_i32 + 1)).read() != u8(10) {
+                return .Error(400)
+            }
+            // Copy chunk payload into decoded_out
+            bytes.extend_from_slice(decoded_out, &buf[pos..(pos + c_i32)])
+            total_decoded += chunk_size
+            pos = pos + c_i32 + 2
+        }
+    }
+    .Error(400)
+}

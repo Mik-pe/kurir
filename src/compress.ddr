@@ -1,0 +1,239 @@
+// kurir.compress — Pure-Dunder RFC 1952 Gzip & RFC 1951 Fixed-Huffman LZ77 Deflate compressor
+// with fast IEEE 802.3 CRC32 (zero external dependencies).
+
+// Compute IEEE 802.3 CRC32 using a 256-entry lookup table.
+pub fn crc32(data: &[]u8) -> u32 {
+    mut table: [u32; 256] = [u32(0); 256]
+    for i in 0..256 {
+        mut c := u32(i)
+        for _ in 0..8 {
+            if c.bit_and(u32(1)) != u32(0) {
+                c = u32(0xEDB88320).bit_xor(c.shr(1))
+            } else {
+                c = c.shr(1)
+            }
+        }
+        table[i] = c
+    }
+    mut crc := u32(0xFFFFFFFF)
+    for i in 0..data.len {
+        idx := i32(crc.bit_xor(u32(data[i])).bit_and(u32(0xFF)))
+        crc = table[idx].bit_xor(crc.shr(8))
+    }
+    crc.bit_xor(u32(0xFFFFFFFF))
+}
+
+struct BitWriter {
+    bits: u64,
+    nbits: i32,
+}
+
+impl BitWriter {
+    fn new() -> Self { Self { bits: u64(0), nbits: 0 } }
+
+    @inline(always)
+    fn put(&mut self, out: &mut []u8, code: u32, count: i32) {
+        self.bits = self.bits.bit_or(u64(code).shl(self.nbits))
+        self.nbits += count
+        while self.nbits >= 8 {
+            out.push(u8(self.bits.bit_and(u64(0xFF))))
+            self.bits = self.bits.shr(8)
+            self.nbits -= 8
+        }
+    }
+
+    // Huffman codes are transmitted MSB-first (bit-reversed into LSB-first stream).
+    @inline(always)
+    fn put_huff(&mut self, out: &mut []u8, code: u32, count: i32) {
+        mut rev := u32(0)
+        mut c := code
+        for _ in 0..count {
+            rev = rev.shl(1).bit_or(c.bit_and(u32(1)))
+            c = c.shr(1)
+        }
+        self.put(out, rev, count)
+    }
+
+    fn flush(&mut self, out: &mut []u8) {
+        if self.nbits > 0 {
+            out.push(u8(self.bits.bit_and(u64(0xFF))))
+            self.bits = u64(0)
+            self.nbits = 0
+        }
+    }
+}
+
+// RFC 1951 §3.2.6 Fixed Huffman literal/length symbol emission.
+@inline(always)
+fn emit_fixed_litlen(bw: &mut BitWriter, out: &mut []u8, sym: u32) {
+    if sym <= u32(143) {
+        bw.put_huff(out, sym + u32(48), 8)
+    } else if sym <= u32(255) {
+        bw.put_huff(out, (sym - u32(144)) + u32(400), 9)
+    } else if sym <= u32(279) {
+        bw.put_huff(out, sym - u32(256), 7)
+    } else {
+        bw.put_huff(out, (sym - u32(280)) + u32(192), 8)
+    }
+}
+
+const LEN_BASE: [u16; 29] = [
+    u16(3), u16(4), u16(5), u16(6), u16(7), u16(8), u16(9), u16(10),
+    u16(11), u16(13), u16(15), u16(17), u16(19), u16(23), u16(27), u16(31),
+    u16(35), u16(43), u16(51), u16(59), u16(67), u16(83), u16(99), u16(115),
+    u16(131), u16(163), u16(195), u16(227), u16(258),
+]
+
+const LEN_EXTRA: [u8; 29] = [
+    u8(0), u8(0), u8(0), u8(0), u8(0), u8(0), u8(0), u8(0),
+    u8(1), u8(1), u8(1), u8(1), u8(2), u8(2), u8(2), u8(2),
+    u8(3), u8(3), u8(3), u8(3), u8(4), u8(4), u8(4), u8(4),
+    u8(5), u8(5), u8(5), u8(5), u8(0),
+]
+
+const DIST_BASE: [u16; 30] = [
+    u16(1), u16(2), u16(3), u16(4), u16(5), u16(7), u16(9), u16(13),
+    u16(17), u16(25), u16(33), u16(49), u16(65), u16(97), u16(129), u16(193),
+    u16(257), u16(385), u16(513), u16(769), u16(1025), u16(1537), u16(2049), u16(3073),
+    u16(4097), u16(6145), u16(8193), u16(12289), u16(16385), u16(24577),
+]
+
+const DIST_EXTRA: [u8; 30] = [
+    u8(0), u8(0), u8(0), u8(0), u8(1), u8(1), u8(2), u8(2),
+    u8(3), u8(3), u8(4), u8(4), u8(5), u8(5), u8(6), u8(6),
+    u8(7), u8(7), u8(8), u8(8), u8(9), u8(9), u8(10), u8(10),
+    u8(11), u8(11), u8(12), u8(12), u8(13), u8(13),
+]
+
+@inline(always)
+fn emit_match(bw: &mut BitWriter, out: &mut []u8, length: i32, dist: i32) {
+    // Length symbol 257..285
+    mut li := 0
+    if length == 258 {
+        li = 28
+    } else {
+        while li < 27 && length >= i32(LEN_BASE[li + 1]) { li += 1 }
+    }
+    emit_fixed_litlen(bw, out, u32(257 + li))
+    lextra := i32(LEN_EXTRA[li])
+    if lextra > 0 {
+        bw.put(out, u32(length - i32(LEN_BASE[li])), lextra)
+    }
+
+    // Distance symbol 0..29 (fixed 5-bit MSB-first code)
+    mut di := 0
+    while di < 29 && dist >= i32(DIST_BASE[di + 1]) { di += 1 }
+    bw.put_huff(out, u32(di), 5)
+    dextra := i32(DIST_EXTRA[di])
+    if dextra > 0 {
+        bw.put(out, u32(dist - i32(DIST_BASE[di])), dextra)
+    }
+}
+
+@inline(always)
+fn hash3(b0: u8, b1: u8, b2: u8) -> i32 {
+    v := u32(b0).shl(16).bit_or(u32(b1).shl(8)).bit_or(u32(b2))
+    i32(v.wrapping_mul(u32(2654435761)).shr(20).bit_and(u32(4095)))
+}
+
+// Fast raw DEFLATE compression into `out` (appends to `out`).
+pub fn deflate_into(src: &[]u8, out: &mut []u8) {
+    n := src.len
+    start_out := out.len
+    mut bw := BitWriter::new()
+    // BFINAL=1, BTYPE=01 (fixed Huffman) => 3 bits: 1, 1, 0 = 0b011 = 3
+    bw.put(out, u32(3), 3)
+
+    mut head: [i32; 4096] = [-1; 4096]
+    mut pos := 0
+    while pos < n {
+        if pos + 3 <= n {
+            h := hash3(src[pos], src[pos + 1], src[pos + 2])
+            cand := head[h]
+            head[h] = pos
+            if cand >= 0 {
+                dist := pos - cand
+                if dist > 0 && dist <= 32768 &&
+                    src[cand] == src[pos] && src[cand + 1] == src[pos + 1] && src[cand + 2] == src[pos + 2] {
+                    mut mlen := 3
+                    max_len := if n - pos < 258 { n - pos } else { 258 }
+                    while mlen < max_len && src[cand + mlen] == src[pos + mlen] {
+                        mlen += 1
+                    }
+                    emit_match(&mut bw, out, mlen, dist)
+                    // Insert next few positions into hash table for better ratio
+                    mut step := 1
+                    limit_step := if mlen < 4 { mlen } else { 4 }
+                    while step < limit_step && pos + step + 3 <= n {
+                        h2 := hash3(src[pos + step], src[pos + step + 1], src[pos + step + 2])
+                        head[h2] = pos + step
+                        step += 1
+                    }
+                    pos += mlen
+                    continue
+                }
+            }
+        }
+        emit_fixed_litlen(&mut bw, out, u32(src[pos]))
+        pos += 1
+    }
+    // End-of-block symbol 256
+    emit_fixed_litlen(&mut bw, out, u32(256))
+    bw.flush(out)
+
+    // If compressed grew larger than stored block, emit stored blocks instead!
+    if out.len - start_out > n + 10 {
+        out.truncate(start_out)
+        mut p := 0
+        while p < n || (n == 0 && p == 0) {
+            rem := n - p
+            chunk := if rem > 65535 { 65535 } else { rem }
+            bfinal := if p + chunk >= n { u8(1) } else { u8(0) }
+            out.push(bfinal) // BFINAL | BTYPE=00
+            l := u16(chunk)
+            nl := l.bit_not()
+            out.push(u8(l.bit_and(u16(0xFF))))
+            out.push(u8(l.shr(8).bit_and(u16(0xFF))))
+            out.push(u8(nl.bit_and(u16(0xFF))))
+            out.push(u8(nl.shr(8).bit_and(u16(0xFF))))
+            for i in 0..chunk { out.push(src[p + i]) }
+            p += chunk
+            if n == 0 { break }
+        }
+    }
+}
+
+// RFC 1952 Gzip compression into `out` (clears `out` first).
+pub fn gzip_into(src: &[]u8, out: &mut []u8) {
+    out.clear()
+    out.reserve(src.len / 2 + 32)
+    // 10-byte Gzip header
+    out.push(u8(0x1f))
+    out.push(u8(0x8b))
+    out.push(u8(8)) // CM = deflate
+    out.push(u8(0)) // FLG
+    out.push(u8(0)); out.push(u8(0)); out.push(u8(0)); out.push(u8(0)) // MTIME
+    out.push(u8(4)) // XFL = fastest
+    out.push(u8(255)) // OS = unknown
+
+    deflate_into(src, out)
+
+    // 8-byte trailer: CRC32 (LE) + ISIZE (LE)
+    c := crc32(src)
+    out.push(u8(c.bit_and(u32(0xFF))))
+    out.push(u8(c.shr(8).bit_and(u32(0xFF))))
+    out.push(u8(c.shr(16).bit_and(u32(0xFF))))
+    out.push(u8(c.shr(24).bit_and(u32(0xFF))))
+
+    sz := u32(src.len)
+    out.push(u8(sz.bit_and(u32(0xFF))))
+    out.push(u8(sz.shr(8).bit_and(u32(0xFF))))
+    out.push(u8(sz.shr(16).bit_and(u32(0xFF))))
+    out.push(u8(sz.shr(24).bit_and(u32(0xFF))))
+}
+
+pub fn gzip(src: &[]u8) -> []u8 {
+    mut out: []u8 = []
+    gzip_into(src, &mut out)
+    out
+}
